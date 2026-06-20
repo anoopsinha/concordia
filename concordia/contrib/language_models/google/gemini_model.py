@@ -226,6 +226,11 @@ class GeminiModel(language_model.LanguageModel):
         response_mime_type='text/plain',
         safety_settings=self._safety_settings,
         seed=seed,
+        # Disable "thinking" on Gemini 2.5 models. Thinking tokens count against
+        # max_output_tokens, and when they consume the whole budget the API
+        # returns a candidate whose content.parts is None, which crashes the
+        # extraction below.
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
     )
 
     chat = self._client.chats.create(
@@ -237,12 +242,14 @@ class GeminiModel(language_model.LanguageModel):
 
     try:
       response = sample.candidates[0].content.parts[0].text
-    except (ValueError, IndexError, AttributeError) as e:
+    except (ValueError, IndexError, AttributeError, TypeError) as e:
       logging.error('An error occurred: %s', e)
       logging.debug('prompt: %s', prompt)
       logging.debug('sample: %s', sample)
       response = ''
-      response = self._strip_markdown(response)
+    # Strip markdown code fences (e.g. ```json ... ```). Gemini frequently wraps
+    # JSON action specs in fences, which breaks downstream parsers.
+    response = self._strip_markdown(response)
     if self._measurements is not None:
       self._measurements.publish_datum(
           self._channel, {'raw_text_length': len(response)}
