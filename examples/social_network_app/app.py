@@ -153,9 +153,35 @@ def more():
   })
 
 
+@app.route('/post', methods=['POST'])
+def post():
+  """Inject a human-authored post into the forum and return it for rendering."""
+  data = flask.request.get_json(silent=True) or {}
+  content = (data.get('content') or '').strip()
+  title = (data.get('title') or '').strip()
+  if not content:
+    return flask.jsonify({'error': 'Post content is required.'}), 400
+  with _request_lock:
+    try:
+      _ensure_started()
+      result = sim_lib.post_as_human(_state['sim'], content, title=title)
+      if result is None:
+        return flask.jsonify({'error': 'Forum is not ready yet.'}), 503
+      # Mark as already-seen so the next /more does not re-render it.
+      with _cond:
+        post_id = result['post_id']
+        _state['seen']['posts'].add(post_id)
+        _state['seen']['replies'][post_id] = 0
+    except Exception as exc:  # pylint: disable=broad-except
+      return flask.jsonify({'error': str(exc)}), 500
+  return flask.jsonify({'event': result['event']})
+
+
 @app.route('/')
 def index():
-  return flask.render_template_string(_PAGE, forum_name=sim_lib.FORUM_NAME)
+  return flask.render_template_string(
+      _PAGE, forum_name=sim_lib.FORUM_NAME, human_name=sim_lib.HUMAN_NAME
+  )
 
 
 _PAGE = """<!doctype html>
@@ -192,6 +218,19 @@ _PAGE = """<!doctype html>
               border: none; border-radius: 999px; cursor: pointer; }
   .more-btn:hover:not(:disabled) { background: #1a8cd8; }
   .more-btn:disabled { background: #8ecdf5; cursor: default; }
+  .post.mine { background: #e8f5fe; border-color: #b6e0fb; }
+  .composer { position: sticky; bottom: 0; background: #f5f8fa;
+              border-top: 1px solid #e1e8ed; padding: 12px 4px 16px;
+              margin-top: 10px; }
+  .composer textarea { width: 100%; box-sizing: border-box; resize: vertical;
+              min-height: 56px; padding: 10px; font: inherit; font-size: 15px;
+              border: 1px solid #cfd9de; border-radius: 12px; }
+  .composer-row { display: flex; justify-content: flex-end; margin-top: 8px; }
+  .post-btn { padding: 8px 20px; font-size: 15px; font-weight: 700; color: #fff;
+              background: #1d9bf0; border: none; border-radius: 999px;
+              cursor: pointer; }
+  .post-btn:hover:not(:disabled) { background: #1a8cd8; }
+  .post-btn:disabled { background: #8ecdf5; cursor: default; }
   .spinner { display: inline-block; width: 18px; height: 18px;
              border: 3px solid #cfd9de; border-top-color: #1d9bf0;
              border-radius: 50%; animation: spin 0.8s linear infinite;
@@ -205,12 +244,21 @@ _PAGE = """<!doctype html>
   <div id="posts"></div>
   <div id="status"></div>
   <button id="more-btn" class="more-btn">Load more posts</button>
+  <div class="composer">
+    <textarea id="compose" placeholder="Join the conversation as {{ human_name }}…"></textarea>
+    <div class="composer-row">
+      <button id="post-btn" class="post-btn">Post</button>
+    </div>
+  </div>
 </div>
 <script>
+const HUMAN_NAME = {{ human_name | tojson }};
 const postsEl = document.getElementById('posts');
 const statusEl = document.getElementById('status');
 const moreBtn = document.getElementById('more-btn');
-let loading = false, finished = false;
+const composeEl = document.getElementById('compose');
+const postBtn = document.getElementById('post-btn');
+let loading = false, finished = false, posting = false;
 
 function escapeHtml(s) {
   const d = document.createElement('div');
@@ -230,7 +278,8 @@ function color(name) {
 }
 function renderEvent(e) {
   const div = document.createElement('div');
-  div.className = 'post' + (e.kind === 'reply' ? ' reply' : '');
+  div.className = 'post' + (e.kind === 'reply' ? ' reply' : '')
+      + (e.mine || e.author === HUMAN_NAME ? ' mine' : '');
   const meta = [e.timestamp, '\\u25B2 ' + (e.votes || 0)].filter(Boolean)
       .join(' \\u00B7 ');
   const replyTo = e.kind === 'reply' && e.parent_title
@@ -279,7 +328,35 @@ async function loadMore() {
   }
 }
 
+async function submitPost() {
+  const content = composeEl.value.trim();
+  if (!content || posting) return;
+  posting = true;
+  postBtn.disabled = true;
+  try {
+    const resp = await fetch('/post', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({content: content}),
+    });
+    const data = await resp.json();
+    if (data.error) {
+      alert('Could not post: ' + data.error);
+      return;
+    }
+    postsEl.appendChild(renderEvent(data.event));
+    composeEl.value = '';
+    postsEl.lastChild.scrollIntoView({behavior: 'smooth', block: 'end'});
+  } catch (err) {
+    alert('Network error: ' + err);
+  } finally {
+    posting = false;
+    postBtn.disabled = false;
+  }
+}
+
 moreBtn.addEventListener('click', loadMore);
+postBtn.addEventListener('click', submitPost);
 loadMore();  // load the first batch automatically
 </script>
 </body>

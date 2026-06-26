@@ -30,6 +30,9 @@ import sentence_transformers
 FORUM_NAME = 'The Bay Area Futurists Forum'
 FORUM_GM_NAME = 'forum_rules'
 
+# Display name for the interactive human participant.
+HUMAN_NAME = 'You'
+
 # name -> list of formative memories describing the agent.
 MEMBERS = {
     'Ada Okafor': [
@@ -247,3 +250,37 @@ def collect_new_events(sim, seen):
     seen['replies'][post_id] = len(post.replies)
   events.sort(key=lambda e: e['raw_timestamp'])
   return events
+
+
+def post_as_human(sim, content, title='', author=HUMAN_NAME):
+  """Inject a human-authored post into the shared forum.
+
+  ``ForumState`` is thread-safe, so this is safe to call while the simulation
+  thread is stepping. The AI agents read the forum on their next observation
+  step, so they can see and reply to this post when the simulation advances.
+
+  Returns a dict with the new ``post_id`` and a feed ``event`` (already
+  formatted for rendering), or None if the forum is not available yet.
+  """
+  forum_state = get_forum_state(sim)
+  if forum_state is None:
+    return None
+  post_id = forum_state.create_post(
+      author=author, title=title, content=content
+  )
+  post = forum_state._posts[post_id]  # pylint: disable=protected-access
+  return {
+      'post_id': post_id,
+      'event': {
+          'kind': 'post',
+          'author': author,
+          'title': post.title,
+          'content': post.content,
+          'timestamp': format_timestamp(post.timestamp),
+          'raw_timestamp': str(post.timestamp),
+          'votes': post.votes,
+          'parent_title': None,
+          'parent_id': None,
+          'mine': True,
+      },
+  }
