@@ -33,6 +33,8 @@
   },
 
   // Python settings.
+  "python.envFile": "${workspaceFolder}/.env",
+  "python.terminal.useEnvFile": true,
   "python.testing.unittestEnabled": false,
   "python.testing.nosetestsEnabled": false,
   "python.testing.pytestEnabled": true,
