@@ -186,7 +186,12 @@ _PAGE = """<!doctype html>
   .meta { color: #536471; font-weight: 400; }
   .text { font-size: 15px; color: #0f1419; white-space: pre-wrap;
           word-wrap: break-word; line-height: 1.4; }
-  #status { text-align: center; color: #536471; padding: 22px; font-size: 14px; }
+  #status { text-align: center; color: #536471; padding: 14px; font-size: 14px; }
+  .more-btn { display: block; width: 100%; padding: 14px; margin-top: 12px;
+              font-size: 15px; font-weight: 700; color: #fff; background: #1d9bf0;
+              border: none; border-radius: 999px; cursor: pointer; }
+  .more-btn:hover:not(:disabled) { background: #1a8cd8; }
+  .more-btn:disabled { background: #8ecdf5; cursor: default; }
   .spinner { display: inline-block; width: 18px; height: 18px;
              border: 3px solid #cfd9de; border-top-color: #1d9bf0;
              border-radius: 50%; animation: spin 0.8s linear infinite;
@@ -198,13 +203,13 @@ _PAGE = """<!doctype html>
 <div class="feed">
   <div class="feed-title">{{ forum_name }}</div>
   <div id="posts"></div>
-  <div id="sentinel"></div>
   <div id="status"></div>
+  <button id="more-btn" class="more-btn">Load more posts</button>
 </div>
 <script>
 const postsEl = document.getElementById('posts');
 const statusEl = document.getElementById('status');
-const sentinel = document.getElementById('sentinel');
+const moreBtn = document.getElementById('more-btn');
 let loading = false, finished = false;
 
 function escapeHtml(s) {
@@ -246,6 +251,7 @@ function renderEvent(e) {
 async function loadMore() {
   if (loading || finished) return;
   loading = true;
+  moreBtn.disabled = true;
   statusEl.innerHTML = '<span class="spinner"></span>running the simulation\\u2026';
   try {
     const resp = await fetch('/more');
@@ -253,35 +259,28 @@ async function loadMore() {
     if (data.error) {
       statusEl.textContent = 'Error: ' + data.error;
       finished = true;
+      moreBtn.style.display = 'none';
       return;
     }
     (data.events || []).forEach(e => postsEl.appendChild(renderEvent(e)));
     if (data.finished) {
       finished = true;
       statusEl.textContent = 'The simulation has ended.';
+      moreBtn.style.display = 'none';
     } else {
-      statusEl.textContent = 'Scroll down for more\\u2026';
+      statusEl.textContent = '';
+      moreBtn.disabled = false;
     }
   } catch (err) {
     statusEl.textContent = 'Network error: ' + err;
+    moreBtn.disabled = false;
   } finally {
     loading = false;
-    // If the sentinel is still on screen (page not yet scrollable), keep going.
-    if (!finished && isVisible(sentinel)) setTimeout(loadMore, 300);
   }
 }
 
-function isVisible(el) {
-  const r = el.getBoundingClientRect();
-  return r.top < window.innerHeight && r.bottom > 0;
-}
-
-const observer = new IntersectionObserver((entries) => {
-  if (entries.some(en => en.isIntersecting)) loadMore();
-}, { rootMargin: '200px' });
-observer.observe(sentinel);
-
-loadMore();  // initial batch
+moreBtn.addEventListener('click', loadMore);
+loadMore();  // load the first batch automatically
 </script>
 </body>
 </html>
@@ -289,5 +288,10 @@ loadMore();  // initial batch
 
 
 if __name__ == '__main__':
-  # threaded=False so the simulation stepping stays strictly serialized.
-  app.run(host='127.0.0.1', port=5000, threaded=True)
+  # Bind to 0.0.0.0 so the server is reachable through the dev container's
+  # forwarded port (binding to 127.0.0.1 only listens on the container's
+  # loopback and is often not reachable from the host browser). Override with
+  # the HOST / PORT env vars if needed.
+  host = os.environ.get('HOST', '0.0.0.0')
+  port = int(os.environ.get('PORT', '5000'))
+  app.run(host=host, port=port, threaded=True)
