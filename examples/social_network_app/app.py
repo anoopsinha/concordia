@@ -95,8 +95,10 @@ def _ensure_started():
   """Build the model/sim and launch the (paused) background sim thread once."""
   if _state['started']:
     return
-  model, embedder = sim_lib.build_model_and_embedder()
-  _state['sim'] = sim_lib.build_simulation(model, embedder)
+  model, agent_models, embedder = sim_lib.build_models_and_embedder()
+  _state['sim'] = sim_lib.build_simulation(
+      model, embedder, agent_models=agent_models
+  )
   _state['controller'] = step_controller_lib.StepController(start_paused=True)
   _state['started'] = True
   threading.Thread(target=_run_sim, daemon=True).start()
@@ -282,8 +284,9 @@ function renderEvent(e) {
       + (e.mine || e.author === HUMAN_NAME ? ' mine' : '');
   const meta = [e.timestamp, '\\u25B2 ' + (e.votes || 0)].filter(Boolean)
       .join(' \\u00B7 ');
-  const replyTo = e.kind === 'reply' && e.parent_title
-      ? '<div class="reply-to">\\u21B3 replying to: ' + escapeHtml(e.parent_title)
+  const parentLabel = e.parent_title || e.parent_author;
+  const replyTo = e.kind === 'reply' && parentLabel
+      ? '<div class="reply-to">\\u21B3 replying to: ' + escapeHtml(parentLabel)
         + '</div>' : '';
   const title = e.title
       ? '<div class="ptitle">' + escapeHtml(e.title) + '</div>' : '';

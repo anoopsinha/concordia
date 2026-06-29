@@ -13,12 +13,13 @@ of that it exposes helpers to:
 import datetime
 import os
 
-from concordia.contrib import language_models as language_model_utils
 from concordia.contrib.components.game_master import forum as forum_module
+from concordia.contrib.language_models.openai.gpt_model import GptLanguageModel
+from concordia.language_model import language_model as language_model_lib
 from concordia.environment.engines import asynchronous
 import concordia.prefabs.entity as entity_prefabs
-import concordia.prefabs.game_master as game_master_prefabs
 from concordia.prefabs.game_master import async_social_media as social_gm
+import concordia.prefabs.game_master as game_master_prefabs
 from concordia.prefabs.simulation import generic as simulation
 from concordia.typing import prefab as prefab_lib
 from concordia.utils import async_measurements
@@ -26,12 +27,25 @@ from concordia.utils import helper_functions
 import numpy as np
 import sentence_transformers
 
-
 FORUM_NAME = 'The Bay Area Futurists Forum'
 FORUM_GM_NAME = 'forum_rules'
 
 # Display name for the interactive human participant.
 HUMAN_NAME = 'You'
+
+# All models are served through Poe's OpenAI-compatible API.
+POE_BASE_URL = 'https://api.poe.com/v1'
+
+# Default model (used for the game master and any actor not listed below).
+DEFAULT_MODEL = 'gemini-2.5-flash'
+
+# Per-actor model assignment via Poe submodels -- each actor runs on a
+# different provider's model. Actors not listed fall back to DEFAULT_MODEL.
+MEMBER_MODELS = {
+    'Ada Okafor': 'GPT-5',                 # optimist on OpenAI
+    'Marcus Reilly': 'Claude-Sonnet-4.5',  # skeptic on Anthropic
+    'Lena Vasquez': 'gemini-3.5-flash',    # pragmatist on Google
+}
 
 # name -> list of formative memories describing the agent.
 MEMBERS = {
@@ -60,8 +74,8 @@ MEMBERS = {
 
 PREMISE = (
     f'It is 2026 in the San Francisco Bay Area. Members of {FORUM_NAME} are'
-    ' discussing whether recent AI progress is a step toward genuine'
-    ' understanding or just sophisticated pattern matching.'
+    ' discussing how to cure cancer using AI.  Their goal is to come up'
+    ' with a plan to use AI to accelerate cancer research and treatment.'
 )
 
 # Keep posts short (same instruction the notebook appends to the GM prompt).
@@ -77,24 +91,105 @@ _SELF_PERCEPTION_HISTORY_LENGTH = 1_000_000
 _PERSON_BY_SITUATION_HISTORY_LENGTH = 0
 
 
-def build_model_and_embedder(model_name='gemini-2.5-flash'):
-  """Build the Gemini model and the local sentence embedder."""
-  api_key = os.environ.get('GEMINI_API_KEY', '')
+class PoeLanguageModel(GptLanguageModel):
+  """OpenAI-compatible model for Poe that sends only standard parameters.
+
+  The base GptLanguageModel sends GPT-5-only extensions (reasoning_effort and
+  verbosity) on every request. Poe rejects the full GPT-5 parameter set for
+  non-OpenAI submodels (e.g. Gemini, Claude) with "Failed to parse parameters",
+  so this override drops those two extensions. Both sample_text and
+  sample_choice funnel through _sample_text, so this fixes both.
+  """
+
+  def _sample_text(
+      self,
+      prompt,
+      reasoning_effort,
+      verbosity,
+      *,
+      max_tokens=language_model_lib.DEFAULT_MAX_TOKENS,
+      terminators=language_model_lib.DEFAULT_TERMINATORS,
+      temperature=1.0,
+      top_p=language_model_lib.DEFAULT_TOP_P,
+      timeout=language_model_lib.DEFAULT_TIMEOUT_SECONDS,
+      seed=None,
+  ):
+    del reasoning_effort, verbosity, terminators, top_p  # not sent to Poe
+    messages = [
+        {
+            'role': 'system',
+            'content': (
+                'You always continue input provided by the user and you never'
+                ' repeat what the user already said.'
+            ),
+        },
+        {'role': 'user', 'content': 'Question: Is Jake a turtle?\nAnswer: Jake is '},
+        {'role': 'assistant', 'content': 'not a turtle.'},
+        {
+            'role': 'user',
+            'content': (
+                'Question: What is Priya doing right now?\nAnswer: Priya is'
+                ' currently '
+            ),
+        },
+        {'role': 'assistant', 'content': 'sleeping.'},
+        {'role': 'user', 'content': prompt},
+    ]
+    response = self._client.chat.completions.create(
+        model=self._model_name,
+        messages=messages,
+        temperature=temperature,
+        max_completion_tokens=max_tokens,
+        timeout=timeout,
+        seed=seed,
+    )
+    if self._measurements is not None:
+      self._measurements.publish_datum(
+          self._channel,
+          {'raw_text_length': len(response.choices[0].message.content)},
+      )
+    return response.choices[0].message.content
+
+
+def _build_model(model_name):
+  """Build a single model client: a Poe submodel via the OpenAI-compatible API."""
+  api_key = os.environ.get('POE_API_KEY', '')
   if not api_key:
     raise ValueError(
-        'GEMINI_API_KEY is not set. Load it from .env before starting.'
+        'POE_API_KEY is not set. Load it from .env before starting.'
     )
-  model = language_model_utils.language_model_setup(
-      api_type='gemini',
+  return PoeLanguageModel(
       model_name=model_name,
       api_key=api_key,
-      disable_language_model=False,
+      api_base=POE_BASE_URL,
   )
+
+
+def build_models_and_embedder():
+  """Build the default model, the per-actor models, and the local embedder.
+
+  Returns:
+    (default_model, agent_models, embedder) where agent_models maps an actor
+    name to its own LanguageModel. Model clients are cached by name, so actors
+    sharing a model name share one client.
+  """
+  cache = {}
+
+  def get_model(name):
+    if name not in cache:
+      cache[name] = _build_model(name)
+    return cache[name]
+
+  default_model = get_model(DEFAULT_MODEL)
+  agent_models = {
+      actor: get_model(model_name)
+      for actor, model_name in MEMBER_MODELS.items()
+  }
   st_model = sentence_transformers.SentenceTransformer(
       'sentence-transformers/all-mpnet-base-v2'
   )
   embedder = lambda x: st_model.encode(x, show_progress_bar=False)
-  return model, embedder
+  return default_model, agent_models, embedder
 
 
 def _build_config():
@@ -139,12 +234,18 @@ def _build_config():
               },
               'player_specific_memories': MEMBERS,
               'shared_memories': [
-                  f'{FORUM_NAME} is an online forum where Bay Area residents'
-                  ' debate the future of AI and technology.',
-                  'Members post threads, reply to each other, and react to'
-                  ' each other’s posts.',
-                  'The culture here favors brief, punchy posts -- a sentence or'
-                  ' two. Long-winded essays are frowned upon.',
+                  (
+                      f'{FORUM_NAME} is an online forum where Bay Area'
+                      ' residents to solve problem together.'
+                  ),
+                  (
+                      'Members post threads, reply to each other, and react to'
+                      ' each other’s posts.'
+                  ),
+                  (
+                      'The culture here favors brief, punchy posts -- a'
+                      ' sentence or two. Long-winded essays are frowned upon.'
+                  ),
               ],
           },
       ),
@@ -160,8 +261,39 @@ def _build_config():
   )
 
 
-def build_simulation(model, embedder):
-  """Build the Simulation on the asynchronous engine (paused stepping ready)."""
+class PerActorSimulation(simulation.Simulation):
+  """Simulation that lets each entity use its own language model.
+
+  The generic Simulation builds every entity with one shared agent model. This
+  subclass temporarily swaps in a per-name model around each add_entity call,
+  so different actors can run on different models. agent_models maps an entity
+  name to its LanguageModel; unlisted entities use the default model.
+  """
+
+  def __init__(self, *args, agent_models=None, **kwargs):
+    # Must be set before super().__init__, which calls add_entity().
+    self._agent_models = agent_models or {}
+    super().__init__(*args, **kwargs)
+
+  def add_entity(self, instance_config, state=None):
+    name = instance_config.params.get('name')
+    model = self._agent_models.get(name)
+    if model is None:
+      return super().add_entity(instance_config, state)
+    saved_model = self._agent_model
+    self._agent_model = model  # used by super().add_entity for this entity
+    try:
+      return super().add_entity(instance_config, state)
+    finally:
+      self._agent_model = saved_model
+
+
+def build_simulation(model, embedder, agent_models=None):
+  """Build the Simulation on the asynchronous engine (paused stepping ready).
+
+  If agent_models is provided ({name: LanguageModel}), each named actor uses
+  its own model; everything else uses `model`.
+  """
   config = _build_config()
   engine = asynchronous.Asynchronous()
   # The async engine requires a single shared measurements object on every
@@ -169,11 +301,12 @@ def build_simulation(model, embedder):
   measurements = async_measurements.ReactiveMeasurements()
   for instance in config.instances:
     instance.params = {**instance.params, 'measurements': measurements}
-  return simulation.Simulation(
+  return PerActorSimulation(
       config=config,
       model=model,
       embedder=embedder,
       engine=engine,
+      agent_models=agent_models,
   )
 
 
@@ -245,6 +378,7 @@ def collect_new_events(sim, seen):
           'raw_timestamp': str(reply.get('timestamp', '')),
           'votes': reply.get('votes', 0),
           'parent_title': post.title,
+          'parent_author': post.author,
           'parent_id': post_id,
       })
     seen['replies'][post_id] = len(post.replies)
