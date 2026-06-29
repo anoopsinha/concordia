@@ -59,49 +59,84 @@ _TOTAL_MAX_STEPS = 100_000
 app = flask.Flask(__name__)
 
 # All shared state guarded by _cond (for step accounting) / _request_lock (to
-# serialize the /more endpoint so we never step the controller concurrently).
+# serialize /more, /all and /configure so we never step or rebuild concurrently).
 _state = {
     'sim': None,
     'controller': None,
+    'thread': None,
+    'settings': None,
+    'embedder': None,
     'seen': sim_lib.new_seen(),
     'steps_done': 0,
     'started': False,
     'finished': False,
+    'gen': 0,  # generation counter: guards against a torn-down sim's callbacks
 }
 _cond = threading.Condition()
 _request_lock = threading.Lock()
 
 
-def _step_callback(_step_data):
+def _author_models():
+  """Map of actor name -> model name for the current settings (for badges)."""
+  settings = _state['settings'] or {}
+  return {a['name']: a['model'] for a in settings.get('actors', [])}
+
+
+def _build_and_start(settings):
+  """(Re)build the simulation from settings and start its background thread."""
+  gm_model, agent_models = sim_lib.build_model_clients(settings)
+  if _state['embedder'] is None:
+    _state['embedder'] = sim_lib.build_embedder()
+  gen = _state['gen'] + 1
+  sim = sim_lib.build_simulation(
+      settings, gm_model, agent_models, _state['embedder']
+  )
+  controller = step_controller_lib.StepController(start_paused=True)
   with _cond:
-    _state['steps_done'] += 1
-    _cond.notify_all()
-
-
-def _run_sim():
-  try:
-    _state['sim'].play(
-        max_steps=_TOTAL_MAX_STEPS,
-        step_controller=_state['controller'],
-        step_callback=_step_callback,
+    _state.update(
+        gen=gen, settings=settings, sim=sim, controller=controller,
+        seen=sim_lib.new_seen(), steps_done=0, finished=False, started=True,
     )
-  finally:
+
+  def on_step(_step_data):
     with _cond:
-      _state['finished'] = True
-      _cond.notify_all()
+      if _state['gen'] == gen:
+        _state['steps_done'] += 1
+        _cond.notify_all()
+
+  def run():
+    try:
+      sim.play(
+          max_steps=_TOTAL_MAX_STEPS,
+          step_controller=controller,
+          step_callback=on_step,
+      )
+    finally:
+      with _cond:
+        if _state['gen'] == gen:
+          _state['finished'] = True
+        _cond.notify_all()
+
+  thread = threading.Thread(target=run, daemon=True)
+  _state['thread'] = thread
+  thread.start()
 
 
 def _ensure_started():
-  """Build the model/sim and launch the (paused) background sim thread once."""
+  """Launch the (paused) background sim with default settings once."""
   if _state['started']:
     return
-  model, agent_models, embedder = sim_lib.build_models_and_embedder()
-  _state['sim'] = sim_lib.build_simulation(
-      model, embedder, agent_models=agent_models
-  )
-  _state['controller'] = step_controller_lib.StepController(start_paused=True)
-  _state['started'] = True
-  threading.Thread(target=_run_sim, daemon=True).start()
+  _build_and_start(sim_lib.default_settings())
+
+
+def _reconfigure(settings):
+  """Stop the running simulation and rebuild it from new settings."""
+  if _state['controller'] is not None:
+    _state['controller'].stop()  # let the current play() exit at a step boundary
+  thread = _state['thread']
+  if thread is not None:
+    thread.join(timeout=10)  # best-effort; the gen guard protects new state
+  _build_and_start(settings)
 
 
 def _advance_one_step(timeout=180):
@@ -128,12 +163,12 @@ def _next_events():
     steps += 1
     if steps >= _STEPS_PER_BATCH:
       with _cond:
-        events = sim_lib.collect_new_events(_state['sim'], _state['seen'])
+        events = sim_lib.collect_new_events(_state['sim'], _state['seen'], _author_models())
       if events:
         break
   if not events:
     with _cond:
-      events = sim_lib.collect_new_events(_state['sim'], _state['seen'])
+      events = sim_lib.collect_new_events(_state['sim'], _state['seen'], _author_models())
   with _cond:
     finished = _state['finished']
   return events, finished
@@ -151,7 +186,7 @@ def more():
   return flask.jsonify({
       'events': events,
       'finished': finished,
-      'forum_name': sim_lib.FORUM_NAME,
+      'forum_name': (_state['settings'] or {}).get('forum_name', sim_lib.FORUM_NAME),
   })
 
 
@@ -169,14 +204,14 @@ def all_posts():
       _ensure_started()
       with _cond:
         _state['seen'] = sim_lib.new_seen()  # re-emit everything, then re-sync
-        events = sim_lib.collect_new_events(_state['sim'], _state['seen'])
+        events = sim_lib.collect_new_events(_state['sim'], _state['seen'], _author_models())
         finished = _state['finished']
     except Exception as exc:  # pylint: disable=broad-except
       return flask.jsonify({'error': str(exc)}), 500
   return flask.jsonify({
       'events': events,
       'finished': finished,
-      'forum_name': sim_lib.FORUM_NAME,
+      'forum_name': (_state['settings'] or {}).get('forum_name', sim_lib.FORUM_NAME),
   })
 
 
@@ -202,6 +237,68 @@ def post():
     except Exception as exc:  # pylint: disable=broad-except
       return flask.jsonify({'error': str(exc)}), 500
   return flask.jsonify({'event': result['event']})
+
+
+def _validate_settings(data):
+  """Validate and normalize incoming settings from the configure form."""
+  seen_names = set()
+  actors = []
+  for a in data.get('actors') or []:
+    name = (a.get('name') or '').strip()
+    if not name:
+      continue
+    if name == sim_lib.HUMAN_NAME:
+      raise ValueError(f'Actor name "{name}" is reserved for the human.')
+    if name in seen_names:
+      raise ValueError(f'Duplicate actor name: {name}')
+    seen_names.add(name)
+    model = (a.get('model') or '').strip()
+    if not model:
+      raise ValueError(f'Actor "{name}" needs a model.')
+    actors.append({
+        'name': name,
+        'model': model,
+        'personality': (a.get('personality') or '').strip(),
+    })
+  if not actors:
+    raise ValueError('Add at least one actor.')
+  gm_model = (data.get('gm_model') or '').strip()
+  if not gm_model:
+    raise ValueError('A game master model is required.')
+  return {
+      'forum_name': (data.get('forum_name') or '').strip() or sim_lib.FORUM_NAME,
+      'premise': (data.get('premise') or '').strip() or sim_lib.PREMISE,
+      'gm_model': gm_model,
+      'actors': actors,
+  }
+
+
+@app.route('/settings')
+def get_settings():
+  """Return the current settings plus the suggested model list for the form."""
+  with _request_lock:
+    settings = _state['settings'] or sim_lib.default_settings()
+  return flask.jsonify({
+      'settings': settings,
+      'known_models': sim_lib.KNOWN_MODELS,
+      'human_name': sim_lib.HUMAN_NAME,
+  })
+
+
+@app.route('/configure', methods=['POST'])
+def configure():
+  """Rebuild the simulation from new settings (resets the forum)."""
+  data = flask.request.get_json(silent=True) or {}
+  try:
+    settings = _validate_settings(data)
+  except ValueError as exc:
+    return flask.jsonify({'error': str(exc)}), 400
+  with _request_lock:
+    try:
+      _reconfigure(settings)
+    except Exception as exc:  # pylint: disable=broad-except
+      return flask.jsonify({'error': str(exc)}), 500
+  return flask.jsonify({'ok': True, 'forum_name': settings['forum_name']})
 
 
 @app.route('/')
@@ -267,11 +364,78 @@ _PAGE = """<!doctype html>
              border-radius: 50%; animation: spin 0.8s linear infinite;
              vertical-align: middle; margin-right: 8px; }
   @keyframes spin { to { transform: rotate(360deg); } }
+  .menu-btn { position: fixed; top: 12px; left: 12px; z-index: 50;
+              width: 40px; height: 40px; border-radius: 50%;
+              border: 1px solid #e1e8ed; background: #fff; font-size: 18px;
+              line-height: 1; cursor: pointer;
+              box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
+  .drawer-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.35);
+              opacity: 0; pointer-events: none; transition: opacity .2s;
+              z-index: 60; }
+  .drawer-backdrop.open { opacity: 1; pointer-events: auto; }
+  .drawer { position: fixed; top: 0; left: 0; height: 100%; width: 360px;
+            max-width: 86vw; background: #fff; box-sizing: border-box;
+            box-shadow: 2px 0 14px rgba(0,0,0,0.18); overflow-y: auto;
+            transform: translateX(-100%); transition: transform .2s; z-index: 70; }
+  .drawer.open { transform: translateX(0); }
+  .drawer-head { display: flex; justify-content: space-between; align-items: center;
+            position: sticky; top: 0; background: #fff; padding: 14px 16px;
+            border-bottom: 1px solid #e1e8ed; font-weight: 800; font-size: 16px; }
+  .drawer-close { background: none; border: none; font-size: 24px; line-height: 1;
+            color: #536471; cursor: pointer; }
+  .drawer-body { padding: 8px 16px 24px; }
+  .drawer label { display: block; font-size: 13px; font-weight: 600;
+                  color: #536471; margin: 10px 0 3px; }
+  .drawer input, .drawer textarea { width: 100%; box-sizing: border-box;
+              padding: 7px 9px; font: inherit; font-size: 14px;
+              border: 1px solid #cfd9de; border-radius: 8px; }
+  .drawer textarea { resize: vertical; min-height: 40px; }
+  .actor-row { border: 1px solid #e1e8ed; border-radius: 10px; padding: 8px 10px;
+               margin-top: 8px; }
+  .actor-row .row2 { display: flex; gap: 8px; }
+  .actor-row .a-name { flex: 2; } .actor-row .a-model { flex: 1; }
+  .a-remove { margin-top: 6px; font-size: 12px; color: #e0245e;
+              background: none; border: none; cursor: pointer; padding: 0; }
+  .btn-row { display: flex; gap: 8px; margin: 12px 0 4px; flex-wrap: wrap; }
+  .ghost-btn { padding: 7px 14px; font-size: 14px; font-weight: 600;
+               color: #1d9bf0; background: #fff; border: 1px solid #1d9bf0;
+               border-radius: 999px; cursor: pointer; }
+  .apply-btn { padding: 8px 18px; font-size: 14px; font-weight: 700; color: #fff;
+               background: #0f1419; border: none; border-radius: 999px;
+               cursor: pointer; }
+  .apply-btn:disabled { background: #8a939b; cursor: default; }
+  .settings-hint { font-size: 12px; color: #8899a6; margin-top: 6px; }
+  .feed-title { padding-left: 44px; }
 </style>
 </head>
 <body>
+<datalist id="model-options"></datalist>
+<button id="menu-btn" class="menu-btn" aria-label="Configure" title="Configure">&#9776;</button>
+<div id="drawer-backdrop" class="drawer-backdrop"></div>
+<aside id="drawer" class="drawer">
+  <div class="drawer-head">
+    <span>Configure</span>
+    <button id="drawer-close" class="drawer-close" aria-label="Close">&times;</button>
+  </div>
+  <div class="drawer-body">
+    <label>Forum name</label>
+    <input id="set-forum" type="text">
+    <label>Premise / topic</label>
+    <textarea id="set-premise"></textarea>
+    <label>Game master model</label>
+    <input id="set-gm" type="text" list="model-options">
+    <label>Actors</label>
+    <div id="actors"></div>
+    <div class="btn-row">
+      <button id="add-actor" type="button" class="ghost-btn">+ Add actor</button>
+      <button id="apply-btn" type="button" class="apply-btn">Apply &amp; restart forum</button>
+    </div>
+    <div class="settings-hint">Applying rebuilds the simulation and starts a
+      fresh, empty forum.</div>
+  </div>
+</aside>
 <div class="feed">
-  <div class="feed-title">{{ forum_name }}</div>
+  <div class="feed-title" id="feed-title">{{ forum_name }}</div>
   <div id="posts"></div>
   <div id="status"></div>
   <button id="more-btn" class="more-btn">Load more posts</button>
@@ -289,6 +453,18 @@ const statusEl = document.getElementById('status');
 const moreBtn = document.getElementById('more-btn');
 const composeEl = document.getElementById('compose');
 const postBtn = document.getElementById('post-btn');
+const feedTitleEl = document.getElementById('feed-title');
+const modelOptionsEl = document.getElementById('model-options');
+const menuBtn = document.getElementById('menu-btn');
+const drawerEl = document.getElementById('drawer');
+const drawerBackdropEl = document.getElementById('drawer-backdrop');
+const drawerCloseEl = document.getElementById('drawer-close');
+const setForumEl = document.getElementById('set-forum');
+const setPremiseEl = document.getElementById('set-premise');
+const setGmEl = document.getElementById('set-gm');
+const actorsEl = document.getElementById('actors');
+const addActorBtn = document.getElementById('add-actor');
+const applyBtn = document.getElementById('apply-btn');
 let loading = false, finished = false, posting = false;
 
 function escapeHtml(s) {
@@ -439,8 +615,109 @@ async function loadAll() {
   }
 }
 
+function addActorRow(actor) {
+  actor = actor || {name: '', model: '', personality: ''};
+  const row = document.createElement('div');
+  row.className = 'actor-row';
+  row.innerHTML =
+      '<div class="row2">'
+      + '<input class="a-name" placeholder="Name">'
+      + '<input class="a-model" list="model-options" placeholder="Model">'
+      + '</div>'
+      + '<textarea class="a-persona" placeholder="Personality / bio'
+      + ' (one trait per line)"></textarea>'
+      + '<button type="button" class="a-remove">remove</button>';
+  row.querySelector('.a-name').value = actor.name || '';
+  row.querySelector('.a-model').value = actor.model || '';
+  row.querySelector('.a-persona').value = actor.personality || '';
+  row.querySelector('.a-remove').addEventListener('click', () => row.remove());
+  actorsEl.appendChild(row);
+}
+
+function gatherSettings() {
+  const actors = [];
+  actorsEl.querySelectorAll('.actor-row').forEach(r => {
+    actors.push({
+      name: r.querySelector('.a-name').value.trim(),
+      model: r.querySelector('.a-model').value.trim(),
+      personality: r.querySelector('.a-persona').value,
+    });
+  });
+  return {
+    forum_name: setForumEl.value.trim(),
+    premise: setPremiseEl.value.trim(),
+    gm_model: setGmEl.value.trim(),
+    actors: actors,
+  };
+}
+
+function setTitle(name) {
+  if (name) { feedTitleEl.textContent = name; document.title = name; }
+}
+
+async function loadSettings() {
+  try {
+    const resp = await fetch('/settings');
+    const data = await resp.json();
+    modelOptionsEl.innerHTML = (data.known_models || [])
+        .map(m => '<option value="' + escapeHtml(m) + '">').join('');
+    const s = data.settings || {};
+    setForumEl.value = s.forum_name || '';
+    setPremiseEl.value = s.premise || '';
+    setGmEl.value = s.gm_model || '';
+    actorsEl.innerHTML = '';
+    (s.actors || []).forEach(addActorRow);
+    setTitle(s.forum_name);
+  } catch (err) { /* keep form defaults */ }
+}
+
+async function applySettings() {
+  const settings = gatherSettings();
+  if (!settings.actors.length) { alert('Add at least one actor.'); return; }
+  applyBtn.disabled = true;
+  const prev = applyBtn.textContent;
+  applyBtn.textContent = 'Rebuilding\\u2026';
+  statusEl.innerHTML = '<span class="spinner"></span>rebuilding the forum\\u2026';
+  try {
+    const resp = await fetch('/configure', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(settings),
+    });
+    const data = await resp.json();
+    if (data.error) { alert('Could not apply: ' + data.error); return; }
+    setTitle(data.forum_name);
+    finished = false;
+    moreBtn.style.display = '';
+    postsEl.innerHTML = '';
+    closeDrawer();
+    loadAll();  // fresh forum -> empty, then auto-generates a first batch
+  } catch (err) {
+    alert('Network error: ' + err);
+  } finally {
+    applyBtn.disabled = false;
+    applyBtn.textContent = prev;
+  }
+}
+
+function openDrawer() {
+  drawerEl.classList.add('open');
+  drawerBackdropEl.classList.add('open');
+}
+function closeDrawer() {
+  drawerEl.classList.remove('open');
+  drawerBackdropEl.classList.remove('open');
+}
+
+menuBtn.addEventListener('click', openDrawer);
+drawerCloseEl.addEventListener('click', closeDrawer);
+drawerBackdropEl.addEventListener('click', closeDrawer);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+addActorBtn.addEventListener('click', () => addActorRow());
+applyBtn.addEventListener('click', applySettings);
 moreBtn.addEventListener('click', loadMore);
 postBtn.addEventListener('click', submitPost);
+loadSettings();  // populate the settings form
 loadAll();  // show the full current forum on load
 </script>
 </body>

@@ -47,6 +47,19 @@ MEMBER_MODELS = {
     'Lena Vasquez': 'gemini-3.5-flash',    # pragmatist on Google
 }
 
+# Poe submodels verified to work; offered as suggestions in the settings UI
+# (which also accepts any custom Poe model name).
+KNOWN_MODELS = [
+    'gemini-3.5-flash',
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'GPT-5',
+    'GPT-5-mini',
+    'Claude-Sonnet-4.5',
+    'Claude-Opus-4.8',
+    'Grok-4',
+]
+
 # name -> list of formative memories describing the agent.
 MEMBERS = {
     'Ada Okafor': [
@@ -172,13 +185,36 @@ def _build_model(model_name):
   )
 
 
-def build_models_and_embedder():
-  """Build the default model, the per-actor models, and the local embedder.
+def default_settings():
+  """Return the default UI settings (forum, premise, GM model, actors)."""
+  return {
+      'forum_name': FORUM_NAME,
+      'premise': PREMISE,
+      'gm_model': DEFAULT_MODEL,
+      'actors': [
+          {
+              'name': name,
+              'personality': '\n'.join(memories),
+              'model': MEMBER_MODELS.get(name, DEFAULT_MODEL),
+          }
+          for name, memories in MEMBERS.items()
+      ],
+  }
 
-  Returns:
-    (default_model, agent_models, embedder) where agent_models maps an actor
-    name to its own LanguageModel. Model clients are cached by name, so actors
-    sharing a model name share one client.
+
+def build_embedder():
+  """Build the local sentence embedder (load once; reuse across rebuilds)."""
+  st_model = sentence_transformers.SentenceTransformer(
+      'sentence-transformers/all-mpnet-base-v2'
+  )
+  return lambda x: st_model.encode(x, show_progress_bar=False)
+
+
+def build_model_clients(settings):
+  """Build the GM model and per-actor model clients from settings.
+
+  Returns (gm_model, agent_models) where agent_models maps actor name -> model.
+  Clients are cached by model name, so actors sharing a model share one client.
   """
   cache = {}
 
@@ -187,26 +223,33 @@ def build_models_and_embedder():
       cache[name] = _build_model(name)
     return cache[name]
 
-  default_model = get_model(DEFAULT_MODEL)
+  gm_model = get_model(settings['gm_model'])
   agent_models = {
-      actor: get_model(model_name)
-      for actor, model_name in MEMBER_MODELS.items()
+      actor['name']: get_model(actor['model']) for actor in settings['actors']
   }
-  st_model = sentence_transformers.SentenceTransformer(
-      'sentence-transformers/all-mpnet-base-v2'
-  )
-  embedder = lambda x: st_model.encode(x, show_progress_bar=False)
-  return default_model, agent_models, embedder
+  return gm_model, agent_models
 
 
-def _build_config():
-  """Build the simulation config: one agent per member + the forum GM."""
+def _build_config(settings):
+  """Build the simulation config from settings: one agent per actor + the GM."""
+  actors = settings['actors']
+  # Personality text (one trait/memory per line) -> list of formative memories.
+  member_memories = {
+      actor['name']: [
+          line.strip()
+          for line in actor['personality'].splitlines()
+          if line.strip()
+      ]
+      for actor in actors
+  }
+  forum_name = settings['forum_name']
+
   entity_instances = [
       prefab_lib.InstanceConfig(
           prefab='basic__Entity',
           role=prefab_lib.Role.ENTITY,
           params={
-              'name': name,
+              'name': actor['name'],
               'observation_history_length': _OBSERVATION_HISTORY_LENGTH,
               'situation_perception_history_length': (
                   _SITUATION_PERCEPTION_HISTORY_LENGTH
@@ -217,7 +260,7 @@ def _build_config():
               ),
           },
       )
-      for name in MEMBERS
+      for actor in actors
   ]
 
   game_masters = [
@@ -226,7 +269,7 @@ def _build_config():
           role=prefab_lib.Role.GAME_MASTER,
           params={
               'name': FORUM_GM_NAME,
-              'forum_name': FORUM_NAME,
+              'forum_name': forum_name,
               'call_to_action': BRIEF_CALL_TO_ACTION,
           },
       ),
@@ -237,13 +280,14 @@ def _build_config():
               'name': 'initial setup',
               'next_game_master_name': FORUM_GM_NAME,
               'player_specific_context': {
-                  name: '\n'.join(mem) for name, mem in MEMBERS.items()
+                  name: '\n'.join(mem)
+                  for name, mem in member_memories.items()
               },
-              'player_specific_memories': MEMBERS,
+              'player_specific_memories': member_memories,
               'shared_memories': [
                   (
-                      f'{FORUM_NAME} is an online forum where Bay Area'
-                      ' residents to solve problem together.'
+                      f'{forum_name} is an online forum where members discuss'
+                      ' and debate together.'
                   ),
                   (
                       'Members post threads, reply to each other, and react to'
@@ -265,7 +309,7 @@ def _build_config():
   ]
 
   return prefab_lib.Config(
-      default_premise=PREMISE,
+      default_premise=settings['premise'],
       prefabs={
           **helper_functions.get_package_classes(entity_prefabs),
           **helper_functions.get_package_classes(game_master_prefabs),
@@ -301,13 +345,13 @@ class PerActorSimulation(simulation.Simulation):
       self._agent_model = saved_model
 
 
-def build_simulation(model, embedder, agent_models=None):
+def build_simulation(settings, gm_model, agent_models, embedder):
   """Build the Simulation on the asynchronous engine (paused stepping ready).
 
-  If agent_models is provided ({name: LanguageModel}), each named actor uses
-  its own model; everything else uses `model`.
+  gm_model is the game master's model; agent_models ({name: LanguageModel})
+  gives each actor its own model.
   """
-  config = _build_config()
+  config = _build_config(settings)
   engine = asynchronous.Asynchronous()
   # The async engine requires a single shared measurements object on every
   # instance.
@@ -316,7 +360,7 @@ def build_simulation(model, embedder, agent_models=None):
     instance.params = {**instance.params, 'measurements': measurements}
   return PerActorSimulation(
       config=config,
-      model=model,
+      model=gm_model,
       embedder=embedder,
       engine=engine,
       agent_models=agent_models,
@@ -363,26 +407,20 @@ def _to_aware_iso(ts):
   return dt.isoformat()
 
 
-def model_for_author(name):
-  """Return the model name an actor runs on, or None (e.g. the human)."""
-  if name in MEMBERS:
-    return MEMBER_MODELS.get(name, DEFAULT_MODEL)
-  return None
-
-
 def new_seen():
   """Create a fresh 'seen' tracker for collect_new_events()."""
   return {'posts': set(), 'replies': {}}
 
 
-def collect_new_events(sim, seen):
+def collect_new_events(sim, seen, author_models=None):
   """Return new post/reply events since the last call; mutates ``seen``.
 
-  Each event is a dict with: kind ('post'|'reply'), author, title (posts only),
-  content, timestamp (formatted), parent_title and parent_id (replies only),
-  and votes. Events are returned in chronological order so the feed can simply
-  append them at the bottom.
+  author_models maps an actor name to its model name (for the model badge);
+  authors not in the map (e.g. the human) get no model. Each event is a dict
+  with: kind ('post'|'reply'), author, model, title (posts only), content,
+  timestamp, parent_* (replies only), and votes. Events are chronological.
   """
+  author_models = author_models or {}
   forum_state = get_forum_state(sim)
   events = []
   if forum_state is None:
@@ -395,7 +433,7 @@ def collect_new_events(sim, seen):
       events.append({
           'kind': 'post',
           'author': post.author,
-          'model': model_for_author(post.author),
+          'model': author_models.get(post.author),
           'title': post.title,
           'content': post.content,
           'timestamp': format_timestamp(post.timestamp),
@@ -410,7 +448,7 @@ def collect_new_events(sim, seen):
       events.append({
           'kind': 'reply',
           'author': reply_author,
-          'model': model_for_author(reply_author),
+          'model': author_models.get(reply_author),
           'title': None,
           'content': reply.get('content', ''),
           'timestamp': format_timestamp(reply.get('timestamp', '')),
@@ -447,7 +485,7 @@ def post_as_human(sim, content, title='', author=HUMAN_NAME):
       'event': {
           'kind': 'post',
           'author': author,
-          'model': model_for_author(author),
+          'model': None,  # human participant has no model
           'title': post.title,
           'content': post.content,
           'timestamp': format_timestamp(post.timestamp),
