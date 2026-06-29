@@ -212,6 +212,10 @@ _PAGE = """<!doctype html>
   .head { font-size: 14px; margin-bottom: 2px; }
   .author { font-weight: 700; color: #0f1419; }
   .meta { color: #536471; font-weight: 400; }
+  .model { display: inline-block; font-size: 11px; font-weight: 600;
+           color: #1d9bf0; background: #e8f5fe; border: 1px solid #b6e0fb;
+           border-radius: 999px; padding: 1px 8px; margin-left: 4px;
+           vertical-align: middle; }
   .text { font-size: 15px; color: #0f1419; white-space: pre-wrap;
           word-wrap: break-word; line-height: 1.4; }
   #status { text-align: center; color: #536471; padding: 14px; font-size: 14px; }
@@ -290,12 +294,15 @@ function renderEvent(e) {
         + '</div>' : '';
   const title = e.title
       ? '<div class="ptitle">' + escapeHtml(e.title) + '</div>' : '';
+  const modelBadge = e.model
+      ? ' <span class="model">' + escapeHtml(e.model) + '</span>' : '';
   div.innerHTML =
       '<div class="avatar" style="background:' + color(e.author) + '">'
       + escapeHtml(initials(e.author)) + '</div>'
       + '<div class="body">' + replyTo + title
       + '<div class="head"><span class="author">' + escapeHtml(e.author)
-      + '</span> <span class="meta">\\u00B7 ' + escapeHtml(meta) + '</span></div>'
+      + '</span>' + modelBadge + ' <span class="meta">\\u00B7 '
+      + escapeHtml(meta) + '</span></div>'
       + '<div class="text">' + escapeHtml(e.content) + '</div></div>';
   return div;
 }

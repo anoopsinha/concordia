@@ -334,6 +334,13 @@ def format_timestamp(ts):
   return f"{dt.strftime('%b %d, %Y')}, {hour}:{dt.strftime('%M %p')}"
 
 
+def model_for_author(name):
+  """Return the model name an actor runs on, or None (e.g. the human)."""
+  if name in MEMBERS:
+    return MEMBER_MODELS.get(name, DEFAULT_MODEL)
+  return None
+
+
 def new_seen():
   """Create a fresh 'seen' tracker for collect_new_events()."""
   return {'posts': set(), 'replies': {}}
@@ -359,6 +366,7 @@ def collect_new_events(sim, seen):
       events.append({
           'kind': 'post',
           'author': post.author,
+          'model': model_for_author(post.author),
           'title': post.title,
           'content': post.content,
           'timestamp': format_timestamp(post.timestamp),
@@ -369,9 +377,11 @@ def collect_new_events(sim, seen):
       })
     already = seen['replies'].get(post_id, 0)
     for reply in post.replies[already:]:
+      reply_author = reply.get('author', '')
       events.append({
           'kind': 'reply',
-          'author': reply.get('author', ''),
+          'author': reply_author,
+          'model': model_for_author(reply_author),
           'title': None,
           'content': reply.get('content', ''),
           'timestamp': format_timestamp(reply.get('timestamp', '')),
@@ -408,6 +418,7 @@ def post_as_human(sim, content, title='', author=HUMAN_NAME):
       'event': {
           'kind': 'post',
           'author': author,
+          'model': model_for_author(author),
           'title': post.title,
           'content': post.content,
           'timestamp': format_timestamp(post.timestamp),
