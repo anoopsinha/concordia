@@ -78,10 +78,17 @@ PREMISE = (
     ' with a plan to use AI to accelerate cancer research and treatment.'
 )
 
-# Keep posts short (same instruction the notebook appends to the GM prompt).
+# Keep posts short and discourage fabrication. Appended to the GM action prompt
+# that every actor receives, so it applies to each actor when they post/reply.
 BRIEF_CALL_TO_ACTION = social_gm.DEFAULT_CALL_TO_ACTION + (
     '\nKeep "content" to at most 1-2 short sentences (under ~40 words). '
     'Be punchy and conversational, like a real social-media post -- no essays.'
+    '\nDo NOT fabricate facts. Never invent or cite specific papers, authors,'
+    ' studies, statistics, percentages, benchmarks, URLs, links, datasets,'
+    ' products, or events, and do not claim to have read a study or to have'
+    ' built or shipped a specific thing. Speak only from your own opinions and'
+    ' general knowledge; if you do not know a specific detail, stay general'
+    ' rather than making one up.'
 )
 
 # History-length knobs copied from the social_media example.
@@ -246,6 +253,12 @@ def _build_config():
                       'The culture here favors brief, punchy posts -- a'
                       ' sentence or two. Long-winded essays are frowned upon.'
                   ),
+                  (
+                      'Members speak from opinion and general knowledge. They do'
+                      ' not fabricate citations, statistics, links, or research'
+                      ' results, and calling out made-up specifics is'
+                      ' encouraged.'
+                  ),
               ],
           },
       ),
@@ -334,6 +347,22 @@ def format_timestamp(ts):
   return f"{dt.strftime('%b %d, %Y')}, {hour}:{dt.strftime('%M %p')}"
 
 
+def _to_aware_iso(ts):
+  """Return an absolute ISO-8601 timestamp (with tz offset) for the client.
+
+  Forum timestamps come from datetime.now() and are naive in the server's
+  local timezone (UTC in the container). Attaching the offset lets the browser
+  render them in the viewer's own local time.
+  """
+  try:
+    dt = datetime.datetime.fromisoformat(str(ts))
+  except (ValueError, TypeError):
+    return str(ts)
+  if dt.tzinfo is None:
+    dt = dt.astimezone()  # assume server-local tz, make it absolute
+  return dt.isoformat()
+
+
 def model_for_author(name):
   """Return the model name an actor runs on, or None (e.g. the human)."""
   if name in MEMBERS:
@@ -370,7 +399,7 @@ def collect_new_events(sim, seen):
           'title': post.title,
           'content': post.content,
           'timestamp': format_timestamp(post.timestamp),
-          'raw_timestamp': str(post.timestamp),
+          'raw_timestamp': _to_aware_iso(post.timestamp),
           'votes': post.votes,
           'parent_title': None,
           'parent_id': None,
@@ -385,7 +414,7 @@ def collect_new_events(sim, seen):
           'title': None,
           'content': reply.get('content', ''),
           'timestamp': format_timestamp(reply.get('timestamp', '')),
-          'raw_timestamp': str(reply.get('timestamp', '')),
+          'raw_timestamp': _to_aware_iso(reply.get('timestamp', '')),
           'votes': reply.get('votes', 0),
           'parent_title': post.title,
           'parent_author': post.author,
@@ -422,7 +451,7 @@ def post_as_human(sim, content, title='', author=HUMAN_NAME):
           'title': post.title,
           'content': post.content,
           'timestamp': format_timestamp(post.timestamp),
-          'raw_timestamp': str(post.timestamp),
+          'raw_timestamp': _to_aware_iso(post.timestamp),
           'votes': post.votes,
           'parent_title': None,
           'parent_id': None,

@@ -155,6 +155,31 @@ def more():
   })
 
 
+@app.route('/all')
+def all_posts():
+  """Return the FULL current forum (all posts + replies), without advancing.
+
+  Used on page load so the view always reflects everything on the server, even
+  after a browser reload (the incremental /more would otherwise skip anything
+  already marked seen). This resets the seen tracker to the current state, so
+  subsequent /more calls return only newer activity.
+  """
+  with _request_lock:
+    try:
+      _ensure_started()
+      with _cond:
+        _state['seen'] = sim_lib.new_seen()  # re-emit everything, then re-sync
+        events = sim_lib.collect_new_events(_state['sim'], _state['seen'])
+        finished = _state['finished']
+    except Exception as exc:  # pylint: disable=broad-except
+      return flask.jsonify({'error': str(exc)}), 500
+  return flask.jsonify({
+      'events': events,
+      'finished': finished,
+      'forum_name': sim_lib.FORUM_NAME,
+  })
+
+
 @app.route('/post', methods=['POST'])
 def post():
   """Inject a human-authored post into the forum and return it for rendering."""
@@ -282,12 +307,25 @@ function color(name) {
   for (let i = 0; i < (name || '').length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
   return 'hsl(' + (Math.abs(h) % 360) + ', 55%, 45%)';
 }
+function localTime(raw, fallback) {
+  // Render an absolute timestamp in the viewer's own local timezone.
+  if (raw) {
+    const d = new Date(raw);
+    if (!isNaN(d.getTime())) {
+      return d.toLocaleString(undefined, {
+        month: 'short', day: 'numeric', year: 'numeric',
+        hour: 'numeric', minute: '2-digit',
+      });
+    }
+  }
+  return fallback || '';
+}
 function renderEvent(e) {
   const div = document.createElement('div');
   div.className = 'post' + (e.kind === 'reply' ? ' reply' : '')
       + (e.mine || e.author === HUMAN_NAME ? ' mine' : '');
-  const meta = [e.timestamp, '\\u25B2 ' + (e.votes || 0)].filter(Boolean)
-      .join(' \\u00B7 ');
+  const meta = [localTime(e.raw_timestamp, e.timestamp), '\\u25B2 ' + (e.votes || 0)]
+      .filter(Boolean).join(' \\u00B7 ');
   const parentLabel = e.parent_title || e.parent_author;
   const replyTo = e.kind === 'reply' && parentLabel
       ? '<div class="reply-to">\\u21B3 replying to: ' + escapeHtml(parentLabel)
@@ -365,9 +403,45 @@ async function submitPost() {
   }
 }
 
+async function loadAll() {
+  // Full snapshot of everything currently on the server (used on page load so
+  // a reload still shows all posts, not just newly-generated ones).
+  if (loading) return;
+  loading = true;
+  moreBtn.disabled = true;
+  statusEl.innerHTML = '<span class="spinner"></span>loading the forum\\u2026';
+  try {
+    const resp = await fetch('/all');
+    const data = await resp.json();
+    if (data.error) {
+      statusEl.textContent = 'Error: ' + data.error;
+      finished = true;
+      moreBtn.style.display = 'none';
+      return;
+    }
+    postsEl.innerHTML = '';  // full refresh
+    (data.events || []).forEach(e => postsEl.appendChild(renderEvent(e)));
+    finished = !!data.finished;
+    if (finished) {
+      statusEl.textContent = 'The simulation has ended.';
+      moreBtn.style.display = 'none';
+    } else {
+      statusEl.textContent = '';
+      moreBtn.disabled = false;
+    }
+  } catch (err) {
+    statusEl.textContent = 'Network error: ' + err;
+    moreBtn.disabled = false;
+  } finally {
+    loading = false;
+    // If the forum is still empty, generate an initial batch.
+    if (!finished && postsEl.children.length === 0) loadMore();
+  }
+}
+
 moreBtn.addEventListener('click', loadMore);
 postBtn.addEventListener('click', submitPost);
-loadMore();  // load the first batch automatically
+loadAll();  // show the full current forum on load
 </script>
 </body>
 </html>
