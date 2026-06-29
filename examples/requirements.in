@@ -8,5 +8,6 @@ matplotlib
 ml_collections
 numpy
 openai
+python-dotenv
 sentence-transformers
 termcolor
