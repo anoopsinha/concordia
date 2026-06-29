@@ -79,7 +79,7 @@ _request_lock = threading.Lock()
 def _author_models():
   """Map of actor name -> model name for the current settings (for badges)."""
   settings = _state['settings'] or {}
-  return {a['name']: a['model'] for a in settings.get('actors', [])}
+  return {a['name']: a['model'] for a in sim_lib.effective_actors(settings)}
 
 
 def _build_and_start(settings):
@@ -226,7 +226,10 @@ def post():
   with _request_lock:
     try:
       _ensure_started()
-      result = sim_lib.post_as_human(_state['sim'], content, title=title)
+      human_name = (_state['settings'] or {}).get('human_name') or sim_lib.HUMAN_NAME
+      result = sim_lib.post_as_human(
+          _state['sim'], content, title=title, author=human_name
+      )
       if result is None:
         return flask.jsonify({'error': 'Forum is not ready yet.'}), 503
       # Mark as already-seen so the next /more does not re-render it.
@@ -241,14 +244,26 @@ def post():
 
 def _validate_settings(data):
   """Validate and normalize incoming settings from the configure form."""
+  human_name = (data.get('human_name') or '').strip() or sim_lib.HUMAN_NAME
+
+  twin_in = data.get('twin') or {}
+  twin = {
+      'enabled': bool(twin_in.get('enabled')),
+      'model': (twin_in.get('model') or '').strip() or sim_lib.DEFAULT_MODEL,
+      'prompt': (twin_in.get('prompt') or '').strip(),
+  }
+  twin_name = f'{human_name} (twin)' if twin['enabled'] else None
+
   seen_names = set()
   actors = []
   for a in data.get('actors') or []:
     name = (a.get('name') or '').strip()
     if not name:
       continue
-    if name == sim_lib.HUMAN_NAME:
-      raise ValueError(f'Actor name "{name}" is reserved for the human.')
+    if name == human_name:
+      raise ValueError(f'Actor name "{name}" clashes with your name.')
+    if name == twin_name:
+      raise ValueError(f'Actor name "{name}" clashes with your twin.')
     if name in seen_names:
       raise ValueError(f'Duplicate actor name: {name}')
     seen_names.add(name)
@@ -260,8 +275,8 @@ def _validate_settings(data):
         'model': model,
         'personality': (a.get('personality') or '').strip(),
     })
-  if not actors:
-    raise ValueError('Add at least one actor.')
+  if not actors and not twin['enabled']:
+    raise ValueError('Add at least one actor (or enable your digital twin).')
   gm_model = (data.get('gm_model') or '').strip()
   if not gm_model:
     raise ValueError('A game master model is required.')
@@ -269,6 +284,8 @@ def _validate_settings(data):
       'forum_name': (data.get('forum_name') or '').strip() or sim_lib.FORUM_NAME,
       'premise': (data.get('premise') or '').strip() or sim_lib.PREMISE,
       'gm_model': gm_model,
+      'human_name': human_name,
+      'twin': twin,
       'actors': actors,
   }
 
@@ -389,7 +406,7 @@ _PAGE = """<!doctype html>
   .drawer input, .drawer textarea { width: 100%; box-sizing: border-box;
               padding: 7px 9px; font: inherit; font-size: 14px;
               border: 1px solid #cfd9de; border-radius: 8px; }
-  .drawer textarea { resize: vertical; min-height: 40px; }
+  .drawer textarea { resize: vertical; min-height: 110px; line-height: 1.35; }
   .actor-row { border: 1px solid #e1e8ed; border-radius: 10px; padding: 8px 10px;
                margin-top: 8px; }
   .actor-row .row2 { display: flex; gap: 8px; }
@@ -405,6 +422,15 @@ _PAGE = """<!doctype html>
                cursor: pointer; }
   .apply-btn:disabled { background: #8a939b; cursor: default; }
   .settings-hint { font-size: 12px; color: #8899a6; margin-top: 6px; }
+  .copy-link { font-size: 12px; font-weight: 600; color: #1d9bf0;
+               text-decoration: none; cursor: pointer; white-space: nowrap; }
+  .copy-link:hover { text-decoration: underline; }
+  .section-title { font-weight: 800; color: #0f1419; font-size: 15px;
+                   margin: 18px 0 2px; padding-top: 12px;
+                   border-top: 1px solid #eef2f4; }
+  .check-label { display: flex; align-items: center; gap: 8px;
+                 font-weight: 600; color: #0f1419; margin: 10px 0 3px; }
+  .check-label input { width: auto; }
   .feed-title { padding-left: 44px; }
 </style>
 </head>
@@ -424,7 +450,29 @@ _PAGE = """<!doctype html>
     <textarea id="set-premise"></textarea>
     <label>Game master model</label>
     <input id="set-gm" type="text" list="model-options">
-    <label>Actors</label>
+
+    <div class="section-title">Digital twin agent</div>
+    <label>Your name (used for your own posts instead of &quot;You&quot;)</label>
+    <input id="set-human" type="text">
+    <label class="check-label">
+      <input id="set-twin-enabled" type="checkbox">
+      Add a digital twin agent of me (an actor named &quot;Name (twin)&quot;)
+    </label>
+    <label>Digital twin prompt</label>
+    <div class="settings-hint">
+      (1) Go to your daily AI chatbot tool.<br>
+      (2) Prompt it to: &quot;Create a prompt about myself that can be used to
+      train my digital twin&quot;
+      <a href="#" id="copy-twin-prompt" class="copy-link"
+         data-copy="Create a prompt about myself that can be used to train my digital twin">copy</a>.<br>
+      (3) Paste the result here.
+    </div>
+    <textarea id="set-twin-prompt"
+      placeholder="Paste your digital twin prompt here…"></textarea>
+    <label>Digital twin model</label>
+    <input id="set-twin-model" type="text" list="model-options">
+
+    <div class="section-title">Actors</div>
     <div id="actors"></div>
     <div class="btn-row">
       <button id="add-actor" type="button" class="ghost-btn">+ Add actor</button>
@@ -447,7 +495,7 @@ _PAGE = """<!doctype html>
   </div>
 </div>
 <script>
-const HUMAN_NAME = {{ human_name | tojson }};
+let humanName = {{ human_name | tojson }};
 const postsEl = document.getElementById('posts');
 const statusEl = document.getElementById('status');
 const moreBtn = document.getElementById('more-btn');
@@ -465,6 +513,10 @@ const setGmEl = document.getElementById('set-gm');
 const actorsEl = document.getElementById('actors');
 const addActorBtn = document.getElementById('add-actor');
 const applyBtn = document.getElementById('apply-btn');
+const setHumanEl = document.getElementById('set-human');
+const twinEnabledEl = document.getElementById('set-twin-enabled');
+const twinPromptEl = document.getElementById('set-twin-prompt');
+const twinModelEl = document.getElementById('set-twin-model');
 let loading = false, finished = false, posting = false;
 
 function escapeHtml(s) {
@@ -499,7 +551,7 @@ function localTime(raw, fallback) {
 function renderEvent(e) {
   const div = document.createElement('div');
   div.className = 'post' + (e.kind === 'reply' ? ' reply' : '')
-      + (e.mine || e.author === HUMAN_NAME ? ' mine' : '');
+      + (e.mine || e.author === humanName ? ' mine' : '');
   const meta = [localTime(e.raw_timestamp, e.timestamp), '\\u25B2 ' + (e.votes || 0)]
       .filter(Boolean).join(' \\u00B7 ');
   const parentLabel = e.parent_title || e.parent_author;
@@ -647,8 +699,19 @@ function gatherSettings() {
     forum_name: setForumEl.value.trim(),
     premise: setPremiseEl.value.trim(),
     gm_model: setGmEl.value.trim(),
+    human_name: setHumanEl.value.trim(),
+    twin: {
+      enabled: twinEnabledEl.checked,
+      prompt: twinPromptEl.value,
+      model: twinModelEl.value.trim(),
+    },
     actors: actors,
   };
+}
+
+function applyHumanName(name) {
+  humanName = name || 'You';
+  composeEl.placeholder = 'Join the conversation as ' + humanName + '\\u2026';
 }
 
 function setTitle(name) {
@@ -665,9 +728,15 @@ async function loadSettings() {
     setForumEl.value = s.forum_name || '';
     setPremiseEl.value = s.premise || '';
     setGmEl.value = s.gm_model || '';
+    setHumanEl.value = s.human_name || '';
+    const twin = s.twin || {};
+    twinEnabledEl.checked = !!twin.enabled;
+    twinPromptEl.value = twin.prompt || '';
+    twinModelEl.value = twin.model || '';
     actorsEl.innerHTML = '';
     (s.actors || []).forEach(addActorRow);
     setTitle(s.forum_name);
+    applyHumanName(s.human_name);
   } catch (err) { /* keep form defaults */ }
 }
 
@@ -687,6 +756,7 @@ async function applySettings() {
     const data = await resp.json();
     if (data.error) { alert('Could not apply: ' + data.error); return; }
     setTitle(data.forum_name);
+    applyHumanName(settings.human_name);
     finished = false;
     moreBtn.style.display = '';
     postsEl.innerHTML = '';
@@ -708,6 +778,25 @@ function closeDrawer() {
   drawerEl.classList.remove('open');
   drawerBackdropEl.classList.remove('open');
 }
+
+const copyLink = document.getElementById('copy-twin-prompt');
+copyLink.addEventListener('click', async (e) => {
+  e.preventDefault();
+  const text = copyLink.dataset.copy;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (err) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (e2) { /* ignore */ }
+    ta.remove();
+  }
+  const prev = copyLink.textContent;
+  copyLink.textContent = 'copied!';
+  setTimeout(() => { copyLink.textContent = prev; }, 1200);
+});
 
 menuBtn.addEventListener('click', openDrawer);
 drawerCloseEl.addEventListener('click', closeDrawer);

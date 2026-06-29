@@ -186,11 +186,17 @@ def _build_model(model_name):
 
 
 def default_settings():
-  """Return the default UI settings (forum, premise, GM model, actors)."""
+  """Return the default UI settings (forum, premise, GM model, actors, twin)."""
   return {
       'forum_name': FORUM_NAME,
       'premise': PREMISE,
       'gm_model': DEFAULT_MODEL,
+      'human_name': HUMAN_NAME,
+      'twin': {
+          'enabled': False,
+          'model': DEFAULT_MODEL,
+          'prompt': '',
+      },
       'actors': [
           {
               'name': name,
@@ -200,6 +206,25 @@ def default_settings():
           for name, memories in MEMBERS.items()
       ],
   }
+
+
+def twin_actor_name(settings):
+  """Name of the digital-twin actor for the given settings, e.g. 'Anoop (twin)'."""
+  human = (settings.get('human_name') or HUMAN_NAME).strip()
+  return f'{human} (twin)'
+
+
+def effective_actors(settings):
+  """Actor list including the digital-twin actor (prepended) when enabled."""
+  actors = list(settings.get('actors') or [])
+  twin = settings.get('twin') or {}
+  if twin.get('enabled'):
+    actors = [{
+        'name': twin_actor_name(settings),
+        'personality': twin.get('prompt', ''),
+        'model': twin.get('model') or DEFAULT_MODEL,
+    }] + actors
+  return actors
 
 
 def build_embedder():
@@ -225,14 +250,15 @@ def build_model_clients(settings):
 
   gm_model = get_model(settings['gm_model'])
   agent_models = {
-      actor['name']: get_model(actor['model']) for actor in settings['actors']
+      actor['name']: get_model(actor['model'])
+      for actor in effective_actors(settings)
   }
   return gm_model, agent_models
 
 
 def _build_config(settings):
   """Build the simulation config from settings: one agent per actor + the GM."""
-  actors = settings['actors']
+  actors = effective_actors(settings)
   # Personality text (one trait/memory per line) -> list of formative memories.
   member_memories = {
       actor['name']: [
