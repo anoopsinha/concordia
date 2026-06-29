@@ -37,7 +37,7 @@ HUMAN_NAME = 'You'
 POE_BASE_URL = 'https://api.poe.com/v1'
 
 # Default model (used for the game master and any actor not listed below).
-DEFAULT_MODEL = 'gemini-2.5-flash'
+DEFAULT_MODEL = 'Claude-Opus-4.8'
 
 # Per-actor model assignment via Poe submodels -- each actor runs on a
 # different provider's model. Actors not listed fall back to DEFAULT_MODEL.
