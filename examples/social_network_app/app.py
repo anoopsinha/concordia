@@ -11,6 +11,7 @@ survives restarts. The simulation runs in a background thread, paused, and is
 advanced a few steps each time the reader clicks "Load more posts".
 """
 
+import datetime
 import json
 import os
 import pathlib
@@ -57,6 +58,43 @@ def _default_forum_settings():
 _STEPS_PER_BATCH = 5
 _MAX_STEPS_PER_BATCH = 30
 _TOTAL_MAX_STEPS = 100_000
+
+# If SIGNUP_INVITE_CODE is set (recommended before exposing the app publicly),
+# new signups must supply it. Empty => open signup (fine for local-only use).
+_SIGNUP_INVITE = os.environ.get('SIGNUP_INVITE_CODE', '').strip()
+_INVITE_REQUIRED = bool(_SIGNUP_INVITE)
+
+# Daily caps on /more (the only endpoint that spends LLM/API credits). Each
+# /more advances a batch of steps. Counters are in-memory and reset at UTC
+# midnight (and on server restart). Tune via env vars.
+_MORE_PER_USER_DAILY = int(os.environ.get('MORE_DAILY_LIMIT_PER_USER', '50'))
+_MORE_GLOBAL_DAILY = int(os.environ.get('MORE_DAILY_LIMIT_GLOBAL', '200'))
+_rate_lock = threading.Lock()
+_rate = {'day': None, 'global': 0, 'users': {}}
+
+
+def _more_allowed(user_id):
+  """Return (allowed, message). Counts one /more against the daily caps."""
+  today = datetime.date.today().isoformat()
+  with _rate_lock:
+    if _rate['day'] != today:
+      _rate['day'] = today
+      _rate['global'] = 0
+      _rate['users'] = {}
+    if _rate['global'] >= _MORE_GLOBAL_DAILY:
+      return False, (
+          f'Daily forum-wide limit reached ({_MORE_GLOBAL_DAILY} loads). '
+          'Try again tomorrow.'
+      )
+    used = _rate['users'].get(user_id, 0)
+    if used >= _MORE_PER_USER_DAILY:
+      return False, (
+          f'You have hit your daily limit ({_MORE_PER_USER_DAILY} loads). '
+          'Try again tomorrow.'
+      )
+    _rate['global'] += 1
+    _rate['users'][user_id] = used + 1
+    return True, None
 
 app = flask.Flask(__name__)
 auth.init_db(_default_forum_settings())
@@ -230,18 +268,27 @@ def _read_log():
 @app.route('/signup', methods=['GET', 'POST'])
 def signup():
   if flask.request.method == 'POST':
+    if _INVITE_REQUIRED and (
+        flask.request.form.get('invite', '').strip() != _SIGNUP_INVITE):
+      return flask.render_template_string(
+          _AUTH_PAGE, mode='signup', error='Invalid invite code.',
+          invite_required=_INVITE_REQUIRED,
+      )
     username = flask.request.form.get('username', '')
     password = flask.request.form.get('password', '')
     try:
       user_id = auth.create_user(username, password)
     except ValueError as exc:
       return flask.render_template_string(
-          _AUTH_PAGE, mode='signup', error=str(exc)
+          _AUTH_PAGE, mode='signup', error=str(exc),
+          invite_required=_INVITE_REQUIRED,
       )
     flask.session['user_id'] = user_id
     flask.session['username'] = username.strip()
     return flask.redirect(flask.url_for('index'))
-  return flask.render_template_string(_AUTH_PAGE, mode='signup', error=None)
+  return flask.render_template_string(
+      _AUTH_PAGE, mode='signup', error=None, invite_required=_INVITE_REQUIRED
+  )
 
 
 @app.route('/login', methods=['GET', 'POST'])
@@ -252,12 +299,15 @@ def login():
     user = auth.verify_login(username, password)
     if not user:
       return flask.render_template_string(
-          _AUTH_PAGE, mode='login', error='Invalid username or password.'
+          _AUTH_PAGE, mode='login', error='Invalid username or password.',
+          invite_required=False,
       )
     flask.session['user_id'] = user['id']
     flask.session['username'] = user['username']
     return flask.redirect(flask.url_for('index'))
-  return flask.render_template_string(_AUTH_PAGE, mode='login', error=None)
+  return flask.render_template_string(
+      _AUTH_PAGE, mode='login', error=None, invite_required=False
+  )
 
 
 @app.route('/logout', methods=['POST'])
@@ -290,6 +340,9 @@ def _feed_response(after, finished):
 @auth.login_required
 def more():
   after = flask.request.args.get('after', 0, type=int)
+  allowed, message = _more_allowed(flask.session.get('user_id'))
+  if not allowed:
+    return flask.jsonify({'error': message, 'limited': True})
   with _request_lock:
     try:
       _ensure_started()
@@ -504,6 +557,10 @@ _AUTH_PAGE = """<!doctype html>
   <input name="password" type="password"
          autocomplete="{{ 'new-password' if mode == 'signup' else 'current-password' }}"
          required>
+  {% if mode == 'signup' and invite_required %}
+  <label>Invite code</label>
+  <input name="invite" autocomplete="off" required>
+  {% endif %}
   {% if error %}<div class="err">{{ error }}</div>{% endif %}
   <button type="submit">{{ 'Sign up' if mode == 'signup' else 'Log in' }}</button>
   <div class="alt">
@@ -815,6 +872,11 @@ async function loadMore() {
   try {
     const resp = await fetch('/more?after=' + cursor);
     const data = await resp.json();
+    if (data.limited) {  // daily cap reached -> not a fatal error
+      statusEl.textContent = data.error;
+      moreBtn.disabled = false;
+      return;
+    }
     if (data.error) {
       statusEl.textContent = 'Error: ' + data.error;
       finished = true; moreBtn.style.display = 'none';
