@@ -32,3 +32,6 @@ __pycache__/
 # Generated example logs / feeds (produced by running the notebooks).
 /examples/*_log.html
 /examples/*_feed.html
+
+# Social-network app runtime data (SQLite accounts + persisted post log).
+/examples/social_network_app/data/

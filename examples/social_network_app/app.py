@@ -1,39 +1,35 @@
-"""Interactive social-network web app backed by a Concordia simulation.
+"""Interactive multi-user social-network web app backed by a Concordia sim.
 
-Run it (with GEMINI_API_KEY in the environment / loaded from .env):
+Run it (with POE_API_KEY in the environment / loaded from .env):
 
     ./venv/bin/python examples/social_network_app/app.py
 
-Then open http://127.0.0.1:5000 . The simulation runs in a background thread,
-paused, and is advanced ~5 steps each time the reader scrolls to the bottom of
-the page -- appending the new posts and replies to the feed. It is one
-persistent forum, so the conversation keeps building (agents remember earlier
-posts).
+Then open http://127.0.0.1:5000 and sign up / log in. All users share one
+forum: each user's digital twin (configured on their account) joins the cast,
+and users post as themselves. Posts are persisted to a JSONL log so the feed
+survives restarts. The simulation runs in a background thread, paused, and is
+advanced a few steps each time the reader clicks "Load more posts".
 """
 
+import json
 import os
 import pathlib
 import sys
 import threading
 
-# Ensure this script's directory is importable. Some environments enable
-# PYTHONSAFEPATH (sys.flags.safe_path), which stops Python from auto-adding the
-# script directory to sys.path, so the sibling import below would fail when the
-# app is launched by path (e.g. `python examples/social_network_app/app.py`).
+# Ensure this script's directory is importable (some environments enable
+# PYTHONSAFEPATH, which stops Python from auto-adding the script directory).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import social_network_sim as sim_lib  # noqa: E402  (after sys.path fix)
+import auth  # noqa: E402  (local module, after sys.path fix)
+import social_network_sim as sim_lib  # noqa: E402
 
-from concordia.environment import step_controller as step_controller_lib
-import flask
+from concordia.environment import step_controller as step_controller_lib  # noqa: E402
+import flask  # noqa: E402
 
 
 def _load_dotenv():
-  """Load KEY=VALUE pairs from the repo-root .env if not already in the env.
-
-  The VSCode notebook kernel does this automatically; a plain terminal does
-  not, so we replicate it here for convenience.
-  """
+  """Load KEY=VALUE pairs from the repo-root .env if not already set."""
   env_path = pathlib.Path(__file__).resolve().parents[2] / '.env'
   if not env_path.exists():
     return
@@ -47,19 +43,28 @@ def _load_dotenv():
 _load_dotenv()
 
 
-# How many simulation steps to advance per scroll-to-bottom. Each step is one
-# agent action and makes live LLM calls. If a batch lands entirely on
-# initialization/bookkeeping and yields no posts, we keep stepping up to
-# _MAX_STEPS_PER_BATCH so the reader always sees something new.
+def _default_forum_settings():
+  """Global forum defaults (forum-level only; twins are per-account)."""
+  base = sim_lib.default_settings()
+  return {
+      'forum_name': base['forum_name'],
+      'premise': base['premise'],
+      'gm_model': base['gm_model'],
+      'actors': base['actors'],
+  }
+
+
 _STEPS_PER_BATCH = 5
 _MAX_STEPS_PER_BATCH = 30
-# Effectively unbounded; the StepController gates actual progress.
 _TOTAL_MAX_STEPS = 100_000
 
 app = flask.Flask(__name__)
+auth.init_db(_default_forum_settings())
+app.secret_key = auth.get_secret_key()
 
-# All shared state guarded by _cond (for step accounting) / _request_lock (to
-# serialize /more, /all and /configure so we never step or rebuild concurrently).
+# Shared simulation state. _cond guards step accounting; _request_lock
+# serializes /more, /all, /post and /configure so we never step or rebuild
+# concurrently. The forum is shared across all logged-in users.
 _state = {
     'sim': None,
     'controller': None,
@@ -70,20 +75,34 @@ _state = {
     'steps_done': 0,
     'started': False,
     'finished': False,
-    'gen': 0,  # generation counter: guards against a torn-down sim's callbacks
+    'gen': 0,
 }
 _cond = threading.Condition()
 _request_lock = threading.Lock()
 
 
+def _current_settings():
+  """Combine global forum settings with all users' twins into one roster."""
+  forum = auth.get_forum_settings()
+  return {
+      'forum_name': forum['forum_name'],
+      'premise': forum['premise'],
+      'gm_model': forum['gm_model'],
+      # Twins are folded into the actor roster; effective_actors() then returns
+      # this list as-is (no per-settings twin to add).
+      'actors': list(forum['actors']) + auth.twin_actors(),
+      'twin': {'enabled': False},
+  }
+
+
 def _author_models():
-  """Map of actor name -> model name for the current settings (for badges)."""
+  """Map actor name -> model name for the current roster (for badges)."""
   settings = _state['settings'] or {}
-  return {a['name']: a['model'] for a in sim_lib.effective_actors(settings)}
+  return {a['name']: a['model'] for a in settings.get('actors', [])}
 
 
 def _build_and_start(settings):
-  """(Re)build the simulation from settings and start its background thread."""
+  """(Re)build the shared simulation from settings; start its bg thread."""
   gm_model, agent_models = sim_lib.build_model_clients(settings)
   if _state['embedder'] is None:
     _state['embedder'] = sim_lib.build_embedder()
@@ -123,24 +142,22 @@ def _build_and_start(settings):
 
 
 def _ensure_started():
-  """Launch the (paused) background sim with default settings once."""
   if _state['started']:
     return
-  _build_and_start(sim_lib.default_settings())
+  _build_and_start(_current_settings())
 
 
-def _reconfigure(settings):
-  """Stop the running simulation and rebuild it from new settings."""
+def _reconfigure():
+  """Stop the running simulation and rebuild from current DB settings+twins."""
   if _state['controller'] is not None:
-    _state['controller'].stop()  # let the current play() exit at a step boundary
+    _state['controller'].stop()
   thread = _state['thread']
   if thread is not None:
-    thread.join(timeout=10)  # best-effort; the gen guard protects new state
-  _build_and_start(settings)
+    thread.join(timeout=10)
+  _build_and_start(_current_settings())
 
 
 def _advance_one_step(timeout=180):
-  """Advance the simulation by exactly one step; return False if it ended."""
   with _cond:
     if _state['finished']:
       return False
@@ -153,120 +170,215 @@ def _advance_one_step(timeout=180):
 
 
 def _next_events():
-  """Advance the sim a batch and return the new feed events."""
   events = []
   steps = 0
-  # Step until we have new content (posts/replies) or hit the cap.
   while steps < _MAX_STEPS_PER_BATCH:
     if not _advance_one_step():
       break
     steps += 1
     if steps >= _STEPS_PER_BATCH:
       with _cond:
-        events = sim_lib.collect_new_events(_state['sim'], _state['seen'], _author_models())
+        events = sim_lib.collect_new_events(
+            _state['sim'], _state['seen'], _author_models()
+        )
       if events:
         break
   if not events:
     with _cond:
-      events = sim_lib.collect_new_events(_state['sim'], _state['seen'], _author_models())
+      events = sim_lib.collect_new_events(
+          _state['sim'], _state['seen'], _author_models()
+      )
   with _cond:
     finished = _state['finished']
   return events, finished
 
 
+# --- persistence (durable JSONL post log) ----------------------------------
+
+
+def _append_events(events):
+  """Append events to the post log (without the per-viewer 'mine' flag)."""
+  if not events:
+    return
+  auth.data_dir()
+  with open(auth.POSTS_LOG_PATH, 'a') as f:
+    for event in events:
+      clean = {k: v for k, v in event.items() if k != 'mine'}
+      f.write(json.dumps(clean) + '\n')
+
+
+def _read_log():
+  """Return all persisted events (the cumulative feed history)."""
+  path = auth.POSTS_LOG_PATH
+  if not os.path.exists(path):
+    return []
+  events = []
+  with open(path) as f:
+    for line in f:
+      line = line.strip()
+      if line:
+        try:
+          events.append(json.loads(line))
+        except json.JSONDecodeError:
+          pass
+  return events
+
+
+# --- auth pages ------------------------------------------------------------
+
+
+@app.route('/signup', methods=['GET', 'POST'])
+def signup():
+  if flask.request.method == 'POST':
+    username = flask.request.form.get('username', '')
+    password = flask.request.form.get('password', '')
+    try:
+      user_id = auth.create_user(username, password)
+    except ValueError as exc:
+      return flask.render_template_string(
+          _AUTH_PAGE, mode='signup', error=str(exc)
+      )
+    flask.session['user_id'] = user_id
+    flask.session['username'] = username.strip()
+    return flask.redirect(flask.url_for('index'))
+  return flask.render_template_string(_AUTH_PAGE, mode='signup', error=None)
+
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+  if flask.request.method == 'POST':
+    username = flask.request.form.get('username', '')
+    password = flask.request.form.get('password', '')
+    user = auth.verify_login(username, password)
+    if not user:
+      return flask.render_template_string(
+          _AUTH_PAGE, mode='login', error='Invalid username or password.'
+      )
+    flask.session['user_id'] = user['id']
+    flask.session['username'] = user['username']
+    return flask.redirect(flask.url_for('index'))
+  return flask.render_template_string(_AUTH_PAGE, mode='login', error=None)
+
+
+@app.route('/logout', methods=['POST'])
+def logout():
+  flask.session.clear()
+  return flask.redirect(flask.url_for('login'))
+
+
+# --- feed endpoints (all gated) --------------------------------------------
+
+
 @app.route('/more')
+@auth.login_required
 def more():
-  """Advance the simulation and return newly created posts/replies as JSON."""
   with _request_lock:
     try:
       _ensure_started()
       events, finished = _next_events()
+      _append_events(events)
     except Exception as exc:  # pylint: disable=broad-except
       return flask.jsonify({'error': str(exc)}), 500
   return flask.jsonify({
       'events': events,
       'finished': finished,
-      'forum_name': (_state['settings'] or {}).get('forum_name', sim_lib.FORUM_NAME),
+      'forum_name': (_state['settings'] or {}).get('forum_name', ''),
   })
 
 
 @app.route('/all')
+@auth.login_required
 def all_posts():
-  """Return the FULL current forum (all posts + replies), without advancing.
-
-  Used on page load so the view always reflects everything on the server, even
-  after a browser reload (the incremental /more would otherwise skip anything
-  already marked seen). This resets the seen tracker to the current state, so
-  subsequent /more calls return only newer activity.
-  """
+  """Return the full persisted feed history (survives restarts/rebuilds)."""
   with _request_lock:
     try:
       _ensure_started()
+      events = _read_log()
       with _cond:
-        _state['seen'] = sim_lib.new_seen()  # re-emit everything, then re-sync
-        events = sim_lib.collect_new_events(_state['sim'], _state['seen'], _author_models())
         finished = _state['finished']
     except Exception as exc:  # pylint: disable=broad-except
       return flask.jsonify({'error': str(exc)}), 500
   return flask.jsonify({
       'events': events,
       'finished': finished,
-      'forum_name': (_state['settings'] or {}).get('forum_name', sim_lib.FORUM_NAME),
+      'forum_name': (_state['settings'] or {}).get('forum_name', ''),
   })
 
 
 @app.route('/post', methods=['POST'])
+@auth.login_required
 def post():
-  """Inject a human-authored post into the forum and return it for rendering."""
   data = flask.request.get_json(silent=True) or {}
   content = (data.get('content') or '').strip()
   title = (data.get('title') or '').strip()
   if not content:
     return flask.jsonify({'error': 'Post content is required.'}), 400
+  username = flask.session.get('username') or 'You'
   with _request_lock:
     try:
       _ensure_started()
-      human_name = (_state['settings'] or {}).get('human_name') or sim_lib.HUMAN_NAME
       result = sim_lib.post_as_human(
-          _state['sim'], content, title=title, author=human_name
+          _state['sim'], content, title=title, author=username
       )
       if result is None:
         return flask.jsonify({'error': 'Forum is not ready yet.'}), 503
-      # Mark as already-seen so the next /more does not re-render it.
       with _cond:
         post_id = result['post_id']
         _state['seen']['posts'].add(post_id)
         _state['seen']['replies'][post_id] = 0
+      _append_events([result['event']])
     except Exception as exc:  # pylint: disable=broad-except
       return flask.jsonify({'error': str(exc)}), 500
   return flask.jsonify({'event': result['event']})
 
 
-def _validate_settings(data):
-  """Validate and normalize incoming settings from the configure form."""
-  human_name = (data.get('human_name') or '').strip() or sim_lib.HUMAN_NAME
+# --- settings: per-account twin + global forum -----------------------------
 
-  twin_in = data.get('twin') or {}
-  twin = {
-      'enabled': bool(twin_in.get('enabled')),
-      'model': (twin_in.get('model') or '').strip() or sim_lib.DEFAULT_MODEL,
-      'prompt': (twin_in.get('prompt') or '').strip(),
-  }
-  twin_name = f'{human_name} (twin)' if twin['enabled'] else None
 
-  seen_names = set()
+@app.route('/settings')
+@auth.login_required
+def get_settings():
+  user = auth.current_user() or {}
+  forum = auth.get_forum_settings()
+  return flask.jsonify({
+      'username': user.get('username', ''),
+      'twin': {
+          'enabled': bool(user.get('twin_enabled', 1)),
+          'prompt': user.get('twin_prompt', ''),
+          'model': user.get('twin_model', '') or 'gemini-2.5-flash',
+      },
+      'forum': forum,
+      'known_models': sim_lib.KNOWN_MODELS,
+  })
+
+
+@app.route('/twin', methods=['POST'])
+@auth.login_required
+def save_twin():
+  """Save the logged-in user's twin. Joins the forum on the next rebuild."""
+  data = flask.request.get_json(silent=True) or {}
+  user_id = flask.session.get('user_id')
+  auth.update_twin(
+      user_id,
+      enabled=bool(data.get('enabled')),
+      prompt=(data.get('prompt') or '').strip(),
+      model=(data.get('model') or '').strip(),
+  )
+  return flask.jsonify({'ok': True})
+
+
+def _validate_forum_settings(data):
+  seen = set()
   actors = []
   for a in data.get('actors') or []:
     name = (a.get('name') or '').strip()
     if not name:
       continue
-    if name == human_name:
-      raise ValueError(f'Actor name "{name}" clashes with your name.')
-    if name == twin_name:
-      raise ValueError(f'Actor name "{name}" clashes with your twin.')
-    if name in seen_names:
+    if ' (twin)' in name:
+      raise ValueError(f'Actor name "{name}" may not contain "(twin)".')
+    if name in seen:
       raise ValueError(f'Duplicate actor name: {name}')
-    seen_names.add(name)
+    seen.add(name)
     model = (a.get('model') or '').strip()
     if not model:
       raise ValueError(f'Actor "{name}" needs a model.')
@@ -275,69 +387,110 @@ def _validate_settings(data):
         'model': model,
         'personality': (a.get('personality') or '').strip(),
     })
-  if not actors and not twin['enabled']:
-    raise ValueError('Add at least one actor (or enable your digital twin).')
   gm_model = (data.get('gm_model') or '').strip()
   if not gm_model:
     raise ValueError('A game master model is required.')
   return {
-      'forum_name': (data.get('forum_name') or '').strip() or sim_lib.FORUM_NAME,
-      'premise': (data.get('premise') or '').strip() or sim_lib.PREMISE,
+      'forum_name': (data.get('forum_name') or '').strip() or 'Forum',
+      'premise': (data.get('premise') or '').strip() or 'Members chat.',
       'gm_model': gm_model,
-      'human_name': human_name,
-      'twin': twin,
       'actors': actors,
   }
 
 
-@app.route('/settings')
-def get_settings():
-  """Return the current settings plus the suggested model list for the form."""
-  with _request_lock:
-    settings = _state['settings'] or sim_lib.default_settings()
-  return flask.jsonify({
-      'settings': settings,
-      'known_models': sim_lib.KNOWN_MODELS,
-      'human_name': sim_lib.HUMAN_NAME,
-  })
-
-
 @app.route('/configure', methods=['POST'])
+@auth.login_required
 def configure():
-  """Rebuild the simulation from new settings (resets the forum)."""
+  """Save shared forum settings and rebuild the forum (brings in all twins)."""
   data = flask.request.get_json(silent=True) or {}
   try:
-    settings = _validate_settings(data)
+    forum = _validate_forum_settings(data)
   except ValueError as exc:
     return flask.jsonify({'error': str(exc)}), 400
   with _request_lock:
     try:
-      _reconfigure(settings)
+      auth.save_forum_settings(forum)
+      if not _current_settings()['actors']:
+        return flask.jsonify(
+            {'error': 'Add at least one actor or enable a twin.'}
+        ), 400
+      _reconfigure()
     except Exception as exc:  # pylint: disable=broad-except
       return flask.jsonify({'error': str(exc)}), 500
-  return flask.jsonify({'ok': True, 'forum_name': settings['forum_name']})
+  return flask.jsonify({'ok': True, 'forum_name': forum['forum_name']})
 
 
 @app.route('/')
+@auth.login_required
 def index():
   return flask.render_template_string(
-      _PAGE, forum_name=sim_lib.FORUM_NAME, human_name=sim_lib.HUMAN_NAME
+      _PAGE, username=flask.session.get('username', '')
   )
 
+
+# ---------------------------------------------------------------------------
+# Templates
+# ---------------------------------------------------------------------------
+
+_AUTH_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ 'Sign up' if mode == 'signup' else 'Log in' }}</title>
+<style>
+  body { margin: 0; background: #f5f8fa; font-family: -apple-system, "Segoe UI",
+         Roboto, sans-serif; display: flex; justify-content: center; }
+  .card { background: #fff; border: 1px solid #e1e8ed; border-radius: 14px;
+          padding: 28px; margin-top: 12vh; width: 320px; box-shadow: 0 2px 10px
+          rgba(0,0,0,0.05); }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.sub { color: #536471; margin: 0 0 18px; font-size: 14px; }
+  label { display: block; font-size: 13px; font-weight: 600; color: #536471;
+          margin: 12px 0 4px; }
+  input { width: 100%; box-sizing: border-box; padding: 9px 11px; font-size: 15px;
+          border: 1px solid #cfd9de; border-radius: 9px; }
+  button { width: 100%; margin-top: 18px; padding: 11px; font-size: 15px;
+           font-weight: 700; color: #fff; background: #1d9bf0; border: none;
+           border-radius: 999px; cursor: pointer; }
+  .err { color: #e0245e; font-size: 13px; margin-top: 12px; }
+  .alt { text-align: center; margin-top: 16px; font-size: 14px; }
+  a { color: #1d9bf0; text-decoration: none; }
+</style></head><body>
+<form class="card" method="post"
+      action="{{ '/signup' if mode == 'signup' else '/login' }}">
+  <h1>{{ 'Create account' if mode == 'signup' else 'Welcome back' }}</h1>
+  <p class="sub">The Bay Area Futurists Forum</p>
+  <label>Username</label>
+  <input name="username" autocomplete="username" autofocus required>
+  <label>Password</label>
+  <input name="password" type="password"
+         autocomplete="{{ 'new-password' if mode == 'signup' else 'current-password' }}"
+         required>
+  {% if error %}<div class="err">{{ error }}</div>{% endif %}
+  <button type="submit">{{ 'Sign up' if mode == 'signup' else 'Log in' }}</button>
+  <div class="alt">
+    {% if mode == 'signup' %}
+      Already have an account? <a href="/login">Log in</a>
+    {% else %}
+      New here? <a href="/signup">Sign up</a>
+    {% endif %}
+  </div>
+</form>
+</body></html>
+"""
 
 _PAGE = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{ forum_name }}</title>
+<title>Forum</title>
 <style>
   body { margin: 0; background: #f5f8fa;
          font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
   .feed { max-width: 620px; margin: 0 auto; padding: 16px 12px 60px; }
   .feed-title { font-size: 22px; font-weight: 800; color: #0f1419;
                 position: sticky; top: 0; background: #f5f8fa;
-                padding: 14px 4px; border-bottom: 1px solid #e1e8ed; }
+                padding: 14px 4px 14px 44px; border-bottom: 1px solid #e1e8ed; }
   .post { display: flex; gap: 12px; padding: 14px 8px; background: #fff;
           border: 1px solid #e1e8ed; border-radius: 12px; margin-top: 10px; }
   .reply { margin-left: 36px; background: #fbfcfe; }
@@ -422,16 +575,18 @@ _PAGE = """<!doctype html>
                cursor: pointer; }
   .apply-btn:disabled { background: #8a939b; cursor: default; }
   .settings-hint { font-size: 12px; color: #8899a6; margin-top: 6px; }
-  .copy-link { font-size: 12px; font-weight: 600; color: #1d9bf0;
-               text-decoration: none; cursor: pointer; white-space: nowrap; }
-  .copy-link:hover { text-decoration: underline; }
   .section-title { font-weight: 800; color: #0f1419; font-size: 15px;
                    margin: 18px 0 2px; padding-top: 12px;
                    border-top: 1px solid #eef2f4; }
   .check-label { display: flex; align-items: center; gap: 8px;
                  font-weight: 600; color: #0f1419; margin: 10px 0 3px; }
   .check-label input { width: auto; }
-  .feed-title { padding-left: 44px; }
+  .copy-link { font-size: 12px; font-weight: 600; color: #1d9bf0;
+               text-decoration: none; cursor: pointer; white-space: nowrap; }
+  .copy-link:hover { text-decoration: underline; }
+  .logout { margin-top: 22px; padding-top: 14px; border-top: 1px solid #eef2f4; }
+  .logout button { background: none; border: none; color: #e0245e;
+                   font-weight: 600; cursor: pointer; padding: 0; font-size: 14px; }
 </style>
 </head>
 <body>
@@ -444,19 +599,12 @@ _PAGE = """<!doctype html>
     <button id="drawer-close" class="drawer-close" aria-label="Close">&times;</button>
   </div>
   <div class="drawer-body">
-    <label>Forum name</label>
-    <input id="set-forum" type="text">
-    <label>Premise / topic</label>
-    <textarea id="set-premise"></textarea>
-    <label>Game master model</label>
-    <input id="set-gm" type="text" list="model-options">
-
-    <div class="section-title">Digital twin agent</div>
-    <label>Your name (used for your own posts instead of &quot;You&quot;)</label>
-    <input id="set-human" type="text">
+    <div class="section-title">My digital twin</div>
+    <div class="settings-hint">Posting as <b id="who"></b>. Your twin is an actor
+      named <b id="twin-name"></b>.</div>
     <label class="check-label">
       <input id="set-twin-enabled" type="checkbox">
-      Add a digital twin agent of me (an actor named &quot;Name (twin)&quot;)
+      Include my digital twin in the forum
     </label>
     <label>Digital twin prompt</label>
     <div class="settings-hint">
@@ -471,31 +619,49 @@ _PAGE = """<!doctype html>
       placeholder="Paste your digital twin prompt here…"></textarea>
     <label>Digital twin model</label>
     <input id="set-twin-model" type="text" list="model-options">
+    <div class="btn-row">
+      <button id="save-twin-btn" type="button" class="apply-btn">Save my twin</button>
+    </div>
+    <div class="settings-hint">Your twin joins the forum the next time it is
+      rebuilt (Apply &amp; rebuild, below).</div>
 
-    <div class="section-title">Actors</div>
+    <div class="section-title">Forum settings (shared)</div>
+    <label>Forum name</label>
+    <input id="set-forum" type="text">
+    <label>Premise / topic</label>
+    <textarea id="set-premise"></textarea>
+    <label>Game master model</label>
+    <input id="set-gm" type="text" list="model-options">
+    <label>AI actors</label>
     <div id="actors"></div>
     <div class="btn-row">
       <button id="add-actor" type="button" class="ghost-btn">+ Add actor</button>
-      <button id="apply-btn" type="button" class="apply-btn">Apply &amp; restart forum</button>
+      <button id="apply-btn" type="button" class="apply-btn">Apply &amp; rebuild forum</button>
     </div>
-    <div class="settings-hint">Applying rebuilds the simulation and starts a
-      fresh, empty forum.</div>
+    <div class="settings-hint">Rebuilding brings in all members' twins and starts
+      a fresh forum. The post log (history) is kept.</div>
+
+    <div class="logout">
+      <form method="post" action="/logout">
+        <button type="submit">Log out ({{ username }})</button>
+      </form>
+    </div>
   </div>
 </aside>
 <div class="feed">
-  <div class="feed-title" id="feed-title">{{ forum_name }}</div>
+  <div class="feed-title" id="feed-title">Forum</div>
   <div id="posts"></div>
   <div id="status"></div>
   <button id="more-btn" class="more-btn">Load more posts</button>
   <div class="composer">
-    <textarea id="compose" placeholder="Join the conversation as {{ human_name }}…"></textarea>
+    <textarea id="compose" placeholder="Join the conversation…"></textarea>
     <div class="composer-row">
       <button id="post-btn" class="post-btn">Post</button>
     </div>
   </div>
 </div>
 <script>
-let humanName = {{ human_name | tojson }};
+let humanName = {{ username | tojson }};
 const postsEl = document.getElementById('posts');
 const statusEl = document.getElementById('status');
 const moreBtn = document.getElementById('more-btn');
@@ -513,10 +679,12 @@ const setGmEl = document.getElementById('set-gm');
 const actorsEl = document.getElementById('actors');
 const addActorBtn = document.getElementById('add-actor');
 const applyBtn = document.getElementById('apply-btn');
-const setHumanEl = document.getElementById('set-human');
+const whoEl = document.getElementById('who');
+const twinNameEl = document.getElementById('twin-name');
 const twinEnabledEl = document.getElementById('set-twin-enabled');
 const twinPromptEl = document.getElementById('set-twin-prompt');
 const twinModelEl = document.getElementById('set-twin-model');
+const saveTwinBtn = document.getElementById('save-twin-btn');
 let loading = false, finished = false, posting = false;
 
 function escapeHtml(s) {
@@ -536,7 +704,6 @@ function color(name) {
   return 'hsl(' + (Math.abs(h) % 360) + ', 55%, 45%)';
 }
 function localTime(raw, fallback) {
-  // Render an absolute timestamp in the viewer's own local timezone.
   if (raw) {
     const d = new Date(raw);
     if (!isNaN(d.getTime())) {
@@ -616,10 +783,7 @@ async function submitPost() {
       body: JSON.stringify({content: content}),
     });
     const data = await resp.json();
-    if (data.error) {
-      alert('Could not post: ' + data.error);
-      return;
-    }
+    if (data.error) { alert('Could not post: ' + data.error); return; }
     postsEl.appendChild(renderEvent(data.event));
     composeEl.value = '';
     postsEl.lastChild.scrollIntoView({behavior: 'smooth', block: 'end'});
@@ -632,8 +796,6 @@ async function submitPost() {
 }
 
 async function loadAll() {
-  // Full snapshot of everything currently on the server (used on page load so
-  // a reload still shows all posts, not just newly-generated ones).
   if (loading) return;
   loading = true;
   moreBtn.disabled = true;
@@ -647,7 +809,7 @@ async function loadAll() {
       moreBtn.style.display = 'none';
       return;
     }
-    postsEl.innerHTML = '';  // full refresh
+    postsEl.innerHTML = '';
     (data.events || []).forEach(e => postsEl.appendChild(renderEvent(e)));
     finished = !!data.finished;
     if (finished) {
@@ -662,7 +824,6 @@ async function loadAll() {
     moreBtn.disabled = false;
   } finally {
     loading = false;
-    // If the forum is still empty, generate an initial batch.
     if (!finished && postsEl.children.length === 0) loadMore();
   }
 }
@@ -686,7 +847,7 @@ function addActorRow(actor) {
   actorsEl.appendChild(row);
 }
 
-function gatherSettings() {
+function gatherForumSettings() {
   const actors = [];
   actorsEl.querySelectorAll('.actor-row').forEach(r => {
     actors.push({
@@ -699,23 +860,18 @@ function gatherSettings() {
     forum_name: setForumEl.value.trim(),
     premise: setPremiseEl.value.trim(),
     gm_model: setGmEl.value.trim(),
-    human_name: setHumanEl.value.trim(),
-    twin: {
-      enabled: twinEnabledEl.checked,
-      prompt: twinPromptEl.value,
-      model: twinModelEl.value.trim(),
-    },
     actors: actors,
   };
 }
 
+function setTitle(name) {
+  if (name) { feedTitleEl.textContent = name; document.title = name; }
+}
 function applyHumanName(name) {
   humanName = name || 'You';
   composeEl.placeholder = 'Join the conversation as ' + humanName + '\\u2026';
-}
-
-function setTitle(name) {
-  if (name) { feedTitleEl.textContent = name; document.title = name; }
+  whoEl.textContent = humanName;
+  twinNameEl.textContent = humanName + ' (twin)';
 }
 
 async function loadSettings() {
@@ -724,25 +880,48 @@ async function loadSettings() {
     const data = await resp.json();
     modelOptionsEl.innerHTML = (data.known_models || [])
         .map(m => '<option value="' + escapeHtml(m) + '">').join('');
-    const s = data.settings || {};
-    setForumEl.value = s.forum_name || '';
-    setPremiseEl.value = s.premise || '';
-    setGmEl.value = s.gm_model || '';
-    setHumanEl.value = s.human_name || '';
-    const twin = s.twin || {};
+    applyHumanName(data.username);
+    const twin = data.twin || {};
     twinEnabledEl.checked = !!twin.enabled;
     twinPromptEl.value = twin.prompt || '';
     twinModelEl.value = twin.model || '';
+    const f = data.forum || {};
+    setForumEl.value = f.forum_name || '';
+    setPremiseEl.value = f.premise || '';
+    setGmEl.value = f.gm_model || '';
     actorsEl.innerHTML = '';
-    (s.actors || []).forEach(addActorRow);
-    setTitle(s.forum_name);
-    applyHumanName(s.human_name);
-  } catch (err) { /* keep form defaults */ }
+    (f.actors || []).forEach(addActorRow);
+    setTitle(f.forum_name);
+  } catch (err) { /* keep defaults */ }
+}
+
+async function saveTwin() {
+  saveTwinBtn.disabled = true;
+  const prev = saveTwinBtn.textContent;
+  saveTwinBtn.textContent = 'Saving\\u2026';
+  try {
+    const resp = await fetch('/twin', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        enabled: twinEnabledEl.checked,
+        prompt: twinPromptEl.value,
+        model: twinModelEl.value.trim(),
+      }),
+    });
+    const data = await resp.json();
+    if (data.error) { alert(data.error); return; }
+    saveTwinBtn.textContent = 'Saved \\u2713';
+    setTimeout(() => { saveTwinBtn.textContent = prev; }, 1400);
+  } catch (err) {
+    alert('Network error: ' + err);
+  } finally {
+    saveTwinBtn.disabled = false;
+  }
 }
 
 async function applySettings() {
-  const settings = gatherSettings();
-  if (!settings.actors.length) { alert('Add at least one actor.'); return; }
+  const settings = gatherForumSettings();
   applyBtn.disabled = true;
   const prev = applyBtn.textContent;
   applyBtn.textContent = 'Rebuilding\\u2026';
@@ -756,12 +935,10 @@ async function applySettings() {
     const data = await resp.json();
     if (data.error) { alert('Could not apply: ' + data.error); return; }
     setTitle(data.forum_name);
-    applyHumanName(settings.human_name);
     finished = false;
     moreBtn.style.display = '';
-    postsEl.innerHTML = '';
     closeDrawer();
-    loadAll();  // fresh forum -> empty, then auto-generates a first batch
+    loadAll();
   } catch (err) {
     alert('Network error: ' + err);
   } finally {
@@ -804,10 +981,11 @@ drawerBackdropEl.addEventListener('click', closeDrawer);
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
 addActorBtn.addEventListener('click', () => addActorRow());
 applyBtn.addEventListener('click', applySettings);
+saveTwinBtn.addEventListener('click', saveTwin);
 moreBtn.addEventListener('click', loadMore);
 postBtn.addEventListener('click', submitPost);
-loadSettings();  // populate the settings form
-loadAll();  // show the full current forum on load
+loadSettings();
+loadAll();
 </script>
 </body>
 </html>
@@ -815,10 +993,6 @@ loadAll();  // show the full current forum on load
 
 
 if __name__ == '__main__':
-  # Bind to 0.0.0.0 so the server is reachable through the dev container's
-  # forwarded port (binding to 127.0.0.1 only listens on the container's
-  # loopback and is often not reachable from the host browser). Override with
-  # the HOST / PORT env vars if needed.
   host = os.environ.get('HOST', '0.0.0.0')
   port = int(os.environ.get('PORT', '5000'))
   app.run(host=host, port=port, threaded=True)
