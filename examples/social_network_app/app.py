@@ -420,6 +420,23 @@ def configure():
   return flask.jsonify({'ok': True, 'forum_name': forum['forum_name']})
 
 
+@app.route('/clear', methods=['POST'])
+@auth.login_required
+def clear_forum():
+  """Delete the persisted post history and rebuild a fresh forum.
+
+  Accounts and forum settings are kept; only the feed/posts are wiped.
+  """
+  with _request_lock:
+    try:
+      if os.path.exists(auth.POSTS_LOG_PATH):
+        os.remove(auth.POSTS_LOG_PATH)
+      _reconfigure()
+    except Exception as exc:  # pylint: disable=broad-except
+      return flask.jsonify({'error': str(exc)}), 500
+  return flask.jsonify({'ok': True})
+
+
 @app.route('/')
 @auth.login_required
 def index():
@@ -574,6 +591,11 @@ _PAGE = """<!doctype html>
                background: #0f1419; border: none; border-radius: 999px;
                cursor: pointer; }
   .apply-btn:disabled { background: #8a939b; cursor: default; }
+  .danger-btn { padding: 8px 18px; font-size: 14px; font-weight: 700;
+                color: #e0245e; background: #fff; border: 1px solid #e0245e;
+                border-radius: 999px; cursor: pointer; }
+  .danger-btn:hover:not(:disabled) { background: #fdecf1; }
+  .danger-btn:disabled { color: #f0a8bf; border-color: #f0a8bf; cursor: default; }
   .settings-hint { font-size: 12px; color: #8899a6; margin-top: 6px; }
   .section-title { font-weight: 800; color: #0f1419; font-size: 15px;
                    margin: 18px 0 2px; padding-top: 12px;
@@ -641,6 +663,13 @@ _PAGE = """<!doctype html>
     <div class="settings-hint">Rebuilding brings in all members' twins and starts
       a fresh forum. The post log (history) is kept.</div>
 
+    <div class="section-title">Danger zone</div>
+    <div class="btn-row">
+      <button id="clear-btn" type="button" class="danger-btn">Clear forum &amp; start over</button>
+    </div>
+    <div class="settings-hint">Deletes all posts (the whole history log) and
+      restarts the forum from scratch. Accounts are kept.</div>
+
     <div class="logout">
       <form method="post" action="/logout">
         <button type="submit">Log out ({{ username }})</button>
@@ -679,6 +708,7 @@ const setGmEl = document.getElementById('set-gm');
 const actorsEl = document.getElementById('actors');
 const addActorBtn = document.getElementById('add-actor');
 const applyBtn = document.getElementById('apply-btn');
+const clearBtn = document.getElementById('clear-btn');
 const whoEl = document.getElementById('who');
 const twinNameEl = document.getElementById('twin-name');
 const twinEnabledEl = document.getElementById('set-twin-enabled');
@@ -947,6 +977,30 @@ async function applySettings() {
   }
 }
 
+async function clearForum() {
+  if (!confirm('Delete ALL posts and restart the forum from scratch? '
+      + 'Accounts are kept. This cannot be undone.')) return;
+  clearBtn.disabled = true;
+  const prev = clearBtn.textContent;
+  clearBtn.textContent = 'Clearing\\u2026';
+  statusEl.innerHTML = '<span class="spinner"></span>clearing & rebuilding\\u2026';
+  try {
+    const resp = await fetch('/clear', {method: 'POST'});
+    const data = await resp.json();
+    if (data.error) { alert('Could not clear: ' + data.error); return; }
+    finished = false;
+    moreBtn.style.display = '';
+    postsEl.innerHTML = '';
+    closeDrawer();
+    loadAll();  // empty now -> auto-generates a fresh first batch
+  } catch (err) {
+    alert('Network error: ' + err);
+  } finally {
+    clearBtn.disabled = false;
+    clearBtn.textContent = prev;
+  }
+}
+
 function openDrawer() {
   drawerEl.classList.add('open');
   drawerBackdropEl.classList.add('open');
@@ -981,6 +1035,7 @@ drawerBackdropEl.addEventListener('click', closeDrawer);
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
 addActorBtn.addEventListener('click', () => addActorRow());
 applyBtn.addEventListener('click', applySettings);
+clearBtn.addEventListener('click', clearForum);
 saveTwinBtn.addEventListener('click', saveTwin);
 moreBtn.addEventListener('click', loadMore);
 postBtn.addEventListener('click', submitPost);
