@@ -269,21 +269,35 @@ def logout():
 # --- feed endpoints (all gated) --------------------------------------------
 
 
-@app.route('/more')
-@auth.login_required
-def more():
-  with _request_lock:
-    try:
-      _ensure_started()
-      events, finished = _next_events()
-      _append_events(events)
-    except Exception as exc:  # pylint: disable=broad-except
-      return flask.jsonify({'error': str(exc)}), 500
+# The feed is delivered from the persisted log via a per-client cursor (the
+# number of log events the client has already rendered). This keeps multiple
+# browsers in sync: every client sees every post, regardless of who triggered
+# it, because the log is the single shared source of truth.
+
+
+def _feed_response(after, finished):
+  """Return the log slice after the client's cursor + the new cursor."""
+  log = _read_log()
   return flask.jsonify({
-      'events': events,
+      'events': log[after:],
+      'cursor': len(log),
       'finished': finished,
       'forum_name': (_state['settings'] or {}).get('forum_name', ''),
   })
+
+
+@app.route('/more')
+@auth.login_required
+def more():
+  after = flask.request.args.get('after', 0, type=int)
+  with _request_lock:
+    try:
+      _ensure_started()
+      new_events, finished = _next_events()
+      _append_events(new_events)
+      return _feed_response(after, finished)
+    except Exception as exc:  # pylint: disable=broad-except
+      return flask.jsonify({'error': str(exc)}), 500
 
 
 @app.route('/all')
@@ -293,16 +307,21 @@ def all_posts():
   with _request_lock:
     try:
       _ensure_started()
-      events = _read_log()
       with _cond:
         finished = _state['finished']
+      return _feed_response(0, finished)
     except Exception as exc:  # pylint: disable=broad-except
       return flask.jsonify({'error': str(exc)}), 500
-  return flask.jsonify({
-      'events': events,
-      'finished': finished,
-      'forum_name': (_state['settings'] or {}).get('forum_name', ''),
-  })
+
+
+@app.route('/feed')
+@auth.login_required
+def feed():
+  """Lightweight poll: return log events past the client's cursor (no stepping)."""
+  after = flask.request.args.get('after', 0, type=int)
+  with _cond:
+    finished = _state['finished']
+  return _feed_response(after, finished)
 
 
 @app.route('/post', methods=['POST'])
@@ -311,6 +330,7 @@ def post():
   data = flask.request.get_json(silent=True) or {}
   content = (data.get('content') or '').strip()
   title = (data.get('title') or '').strip()
+  after = flask.request.args.get('after', 0, type=int)
   if not content:
     return flask.jsonify({'error': 'Post content is required.'}), 400
   username = flask.session.get('username') or 'You'
@@ -327,9 +347,11 @@ def post():
         _state['seen']['posts'].add(post_id)
         _state['seen']['replies'][post_id] = 0
       _append_events([result['event']])
+      with _cond:
+        finished = _state['finished']
+      return _feed_response(after, finished)
     except Exception as exc:  # pylint: disable=broad-except
       return flask.jsonify({'error': str(exc)}), 500
-  return flask.jsonify({'event': result['event']})
 
 
 # --- settings: per-account twin + global forum -----------------------------
@@ -715,7 +737,7 @@ const twinEnabledEl = document.getElementById('set-twin-enabled');
 const twinPromptEl = document.getElementById('set-twin-prompt');
 const twinModelEl = document.getElementById('set-twin-model');
 const saveTwinBtn = document.getElementById('save-twin-btn');
-let loading = false, finished = false, posting = false;
+let finished = false, busy = false, cursor = 0;
 
 function escapeHtml(s) {
   const d = document.createElement('div');
@@ -732,6 +754,10 @@ function color(name) {
   let h = 0;
   for (let i = 0; i < (name || '').length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
   return 'hsl(' + (Math.abs(h) % 360) + ', 55%, 45%)';
+}
+function baseName(name) {
+  // A user's twin ("Anoop (twin)") shares the user's avatar identity.
+  return (name || '').replace(/ \\(twin\\)$/, '');
 }
 function localTime(raw, fallback) {
   if (raw) {
@@ -760,8 +786,8 @@ function renderEvent(e) {
   const modelBadge = e.model
       ? ' <span class="model">' + escapeHtml(e.model) + '</span>' : '';
   div.innerHTML =
-      '<div class="avatar" style="background:' + color(e.author) + '">'
-      + escapeHtml(initials(e.author)) + '</div>'
+      '<div class="avatar" style="background:' + color(baseName(e.author)) + '">'
+      + escapeHtml(initials(baseName(e.author))) + '</div>'
       + '<div class="body">' + replyTo + title
       + '<div class="head"><span class="author">' + escapeHtml(e.author)
       + '</span>' + modelBadge + ' <span class="meta">\\u00B7 '
@@ -770,64 +796,72 @@ function renderEvent(e) {
   return div;
 }
 
+function renderList(events) {
+  (events || []).forEach(e => postsEl.appendChild(renderEvent(e)));
+}
+function applyFinished(isFinished) {
+  finished = !!isFinished;
+  if (finished) {
+    statusEl.textContent = 'The simulation has ended.';
+    moreBtn.style.display = 'none';
+  }
+}
+
 async function loadMore() {
-  if (loading || finished) return;
-  loading = true;
+  if (busy || finished) return;
+  busy = true;
   moreBtn.disabled = true;
   statusEl.innerHTML = '<span class="spinner"></span>running the simulation\\u2026';
   try {
-    const resp = await fetch('/more');
+    const resp = await fetch('/more?after=' + cursor);
     const data = await resp.json();
     if (data.error) {
       statusEl.textContent = 'Error: ' + data.error;
-      finished = true;
-      moreBtn.style.display = 'none';
+      finished = true; moreBtn.style.display = 'none';
       return;
     }
-    (data.events || []).forEach(e => postsEl.appendChild(renderEvent(e)));
-    if (data.finished) {
-      finished = true;
-      statusEl.textContent = 'The simulation has ended.';
-      moreBtn.style.display = 'none';
-    } else {
-      statusEl.textContent = '';
-      moreBtn.disabled = false;
-    }
+    renderList(data.events);
+    cursor = data.cursor;
+    applyFinished(data.finished);
+    if (!finished) { statusEl.textContent = ''; moreBtn.disabled = false; }
   } catch (err) {
     statusEl.textContent = 'Network error: ' + err;
     moreBtn.disabled = false;
   } finally {
-    loading = false;
+    busy = false;
   }
 }
 
 async function submitPost() {
   const content = composeEl.value.trim();
-  if (!content || posting) return;
-  posting = true;
+  if (!content || busy) return;
+  busy = true;
   postBtn.disabled = true;
   try {
-    const resp = await fetch('/post', {
+    const resp = await fetch('/post?after=' + cursor, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({content: content}),
     });
     const data = await resp.json();
     if (data.error) { alert('Could not post: ' + data.error); return; }
-    postsEl.appendChild(renderEvent(data.event));
+    renderList(data.events);
+    cursor = data.cursor;
     composeEl.value = '';
-    postsEl.lastChild.scrollIntoView({behavior: 'smooth', block: 'end'});
+    if (postsEl.lastChild) {
+      postsEl.lastChild.scrollIntoView({behavior: 'smooth', block: 'end'});
+    }
   } catch (err) {
     alert('Network error: ' + err);
   } finally {
-    posting = false;
+    busy = false;
     postBtn.disabled = false;
   }
 }
 
 async function loadAll() {
-  if (loading) return;
-  loading = true;
+  if (busy) return;
+  busy = true;
   moreBtn.disabled = true;
   statusEl.innerHTML = '<span class="spinner"></span>loading the forum\\u2026';
   try {
@@ -835,27 +869,41 @@ async function loadAll() {
     const data = await resp.json();
     if (data.error) {
       statusEl.textContent = 'Error: ' + data.error;
-      finished = true;
-      moreBtn.style.display = 'none';
+      finished = true; moreBtn.style.display = 'none';
       return;
     }
     postsEl.innerHTML = '';
-    (data.events || []).forEach(e => postsEl.appendChild(renderEvent(e)));
-    finished = !!data.finished;
-    if (finished) {
-      statusEl.textContent = 'The simulation has ended.';
-      moreBtn.style.display = 'none';
-    } else {
-      statusEl.textContent = '';
-      moreBtn.disabled = false;
-    }
+    renderList(data.events);
+    cursor = data.cursor;
+    applyFinished(data.finished);
+    if (!finished) { statusEl.textContent = ''; moreBtn.disabled = false; }
   } catch (err) {
     statusEl.textContent = 'Network error: ' + err;
     moreBtn.disabled = false;
   } finally {
-    loading = false;
+    busy = false;
     if (!finished && postsEl.children.length === 0) loadMore();
   }
+}
+
+async function pollFeed() {
+  // Background sync: pick up other users' posts without a manual refresh.
+  if (busy) return;
+  try {
+    const resp = await fetch('/feed?after=' + cursor);
+    const data = await resp.json();
+    if (data.error) return;
+    if (data.cursor < cursor) {  // the forum was cleared/reset -> resync
+      cursor = 0;
+      loadAll();
+      return;
+    }
+    if (data.events && data.events.length) {
+      renderList(data.events);
+      cursor = data.cursor;
+    }
+    if (data.finished && !finished) applyFinished(true);
+  } catch (err) { /* ignore transient poll errors */ }
 }
 
 function addActorRow(actor) {
@@ -1041,6 +1089,7 @@ moreBtn.addEventListener('click', loadMore);
 postBtn.addEventListener('click', submitPost);
 loadSettings();
 loadAll();
+setInterval(pollFeed, 4000);  // keep multiple browsers in sync
 </script>
 </body>
 </html>
