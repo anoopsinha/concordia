@@ -318,18 +318,6 @@ def configure():
   return flask.jsonify({'ok': True, 'forum_name': settings['forum_name']})
 
 
-@app.route('/identity', methods=['POST'])
-def identity():
-  """Update just the human's display name live, without rebuilding the forum."""
-  data = flask.request.get_json(silent=True) or {}
-  name = (data.get('human_name') or '').strip() or sim_lib.HUMAN_NAME
-  with _request_lock:
-    _ensure_started()
-    with _cond:
-      _state['settings'] = {**(_state['settings'] or {}), 'human_name': name}
-  return flask.jsonify({'ok': True, 'human_name': name})
-
-
 @app.route('/')
 def index():
   return flask.render_template_string(
@@ -465,12 +453,7 @@ _PAGE = """<!doctype html>
 
     <div class="section-title">Digital twin agent</div>
     <label>Your name (used for your own posts instead of &quot;You&quot;)</label>
-    <div class="row2">
-      <input id="set-human" type="text" style="flex:1">
-      <button id="set-human-btn" type="button" class="ghost-btn">Set</button>
-    </div>
-    <div class="settings-hint">&quot;Set&quot; applies your name right away. (A
-      full Apply also renames your twin.)</div>
+    <input id="set-human" type="text">
     <label class="check-label">
       <input id="set-twin-enabled" type="checkbox">
       Add a digital twin agent of me (an actor named &quot;Name (twin)&quot;)
@@ -531,7 +514,6 @@ const actorsEl = document.getElementById('actors');
 const addActorBtn = document.getElementById('add-actor');
 const applyBtn = document.getElementById('apply-btn');
 const setHumanEl = document.getElementById('set-human');
-const setHumanBtn = document.getElementById('set-human-btn');
 const twinEnabledEl = document.getElementById('set-twin-enabled');
 const twinPromptEl = document.getElementById('set-twin-prompt');
 const twinModelEl = document.getElementById('set-twin-model');
@@ -814,32 +796,6 @@ copyLink.addEventListener('click', async (e) => {
   const prev = copyLink.textContent;
   copyLink.textContent = 'copied!';
   setTimeout(() => { copyLink.textContent = prev; }, 1200);
-});
-
-async function saveIdentity() {
-  const name = setHumanEl.value.trim() || 'You';
-  setHumanBtn.disabled = true;
-  try {
-    const resp = await fetch('/identity', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({human_name: name}),
-    });
-    const data = await resp.json();
-    if (data.error) { alert(data.error); return; }
-    applyHumanName(data.human_name);
-    const prev = setHumanBtn.textContent;
-    setHumanBtn.textContent = 'Set \\u2713';
-    setTimeout(() => { setHumanBtn.textContent = prev; }, 1200);
-  } catch (err) {
-    alert('Network error: ' + err);
-  } finally {
-    setHumanBtn.disabled = false;
-  }
-}
-setHumanBtn.addEventListener('click', saveIdentity);
-setHumanEl.addEventListener('keydown', e => {
-  if (e.key === 'Enter') { e.preventDefault(); saveIdentity(); }
 });
 
 menuBtn.addEventListener('click', openDrawer);
