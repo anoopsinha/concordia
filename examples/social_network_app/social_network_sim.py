@@ -16,6 +16,8 @@ import os
 from concordia.contrib.components.game_master import forum as forum_module
 from concordia.contrib.language_models.openai.gpt_model import GptLanguageModel
 from concordia.language_model import language_model as language_model_lib
+from concordia.language_model import retry_wrapper
+import openai
 from concordia.environment.engines import asynchronous
 import concordia.prefabs.entity as entity_prefabs
 from concordia.prefabs.game_master import async_social_media as social_gm
@@ -35,6 +37,19 @@ HUMAN_NAME = 'You'
 
 # All models are served through Poe's OpenAI-compatible API.
 POE_BASE_URL = 'https://api.poe.com/v1'
+
+# Per-request timeout (seconds). The 60s library default is too low for heavy
+# models like Claude-Opus on long prompts (formative-memory init), which caused
+# request timeouts that crashed the whole simulation thread.
+_REQUEST_TIMEOUT = 240.0
+
+# Transient errors worth retrying rather than letting them end the simulation.
+_RETRY_ON = (
+    openai.APITimeoutError,
+    openai.APIConnectionError,
+    openai.RateLimitError,
+    openai.InternalServerError,
+)
 
 # Default model (used for the game master and any actor not listed below).
 DEFAULT_MODEL = 'Claude-Opus-4.8'
@@ -155,12 +170,13 @@ class PoeLanguageModel(GptLanguageModel):
         {'role': 'assistant', 'content': 'sleeping.'},
         {'role': 'user', 'content': prompt},
     ]
+    del timeout  # heavy models need more than the 60s library default
     response = self._client.chat.completions.create(
         model=self._model_name,
         messages=messages,
         temperature=temperature,
         max_completion_tokens=max_tokens,
-        timeout=timeout,
+        timeout=_REQUEST_TIMEOUT,
         seed=seed,
     )
     if self._measurements is not None:
@@ -178,10 +194,14 @@ def _build_model(model_name):
     raise ValueError(
         'POE_API_KEY is not set. Load it from .env before starting.'
     )
-  return PoeLanguageModel(
+  model = PoeLanguageModel(
       model_name=model_name,
       api_key=api_key,
       api_base=POE_BASE_URL,
+  )
+  # Retry transient API errors so a single blip doesn't end the simulation.
+  return retry_wrapper.RetryLanguageModel(
+      model, retry_on_exceptions=_RETRY_ON, retry_tries=3
   )
 
 
