@@ -64,7 +64,8 @@ def init_db(default_forum_settings):
           forum_name TEXT NOT NULL,
           premise TEXT NOT NULL,
           gm_model TEXT NOT NULL,
-          actors_json TEXT NOT NULL
+          actors_json TEXT NOT NULL,
+          question TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS app_meta (
           key TEXT PRIMARY KEY,
@@ -72,17 +73,25 @@ def init_db(default_forum_settings):
         );
         """
     )
+    # Migrate older DBs that predate the question column.
+    cols = [r[1] for r in conn.execute('PRAGMA table_info(forum_settings)')]
+    if 'question' not in cols:
+      conn.execute(
+          "ALTER TABLE forum_settings ADD COLUMN question TEXT NOT NULL"
+          " DEFAULT ''"
+      )
     seeded = conn.execute('SELECT id FROM forum_settings WHERE id = 1').fetchone()
     if seeded is None:
       conn.execute(
           'INSERT INTO forum_settings'
-          ' (id, forum_name, premise, gm_model, actors_json)'
-          ' VALUES (1, ?, ?, ?, ?)',
+          ' (id, forum_name, premise, gm_model, actors_json, question)'
+          ' VALUES (1, ?, ?, ?, ?, ?)',
           (
               default_forum_settings['forum_name'],
               default_forum_settings['premise'],
               default_forum_settings['gm_model'],
               json.dumps(default_forum_settings['actors']),
+              default_forum_settings.get('question', ''),
           ),
       )
 
@@ -186,6 +195,7 @@ def get_forum_settings():
       'forum_name': row['forum_name'],
       'premise': row['premise'],
       'gm_model': row['gm_model'],
+      'question': row['question'] if 'question' in row.keys() else '',
       'actors': json.loads(row['actors_json']),
   }
 
@@ -194,12 +204,13 @@ def save_forum_settings(settings):
   with _db() as conn:
     conn.execute(
         'UPDATE forum_settings SET forum_name = ?, premise = ?, gm_model = ?,'
-        ' actors_json = ? WHERE id = 1',
+        ' actors_json = ?, question = ? WHERE id = 1',
         (
             settings['forum_name'],
             settings['premise'],
             settings['gm_model'],
             json.dumps(settings['actors']),
+            settings.get('question', ''),
         ),
     )
 

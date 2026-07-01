@@ -125,6 +125,7 @@ def _current_settings():
   return {
       'forum_name': forum['forum_name'],
       'premise': forum['premise'],
+      'question': forum.get('question') or sim_lib.FOCUS_QUESTION,
       'gm_model': forum['gm_model'],
       # Twins are folded into the actor roster; effective_actors() then returns
       # this list as-is (no per-settings twin to add).
@@ -333,6 +334,7 @@ def _feed_response(after, finished):
       'cursor': len(log),
       'finished': finished,
       'forum_name': (_state['settings'] or {}).get('forum_name', ''),
+      'question': (_state['settings'] or {}).get('question', ''),
   })
 
 
@@ -468,6 +470,9 @@ def _validate_forum_settings(data):
   return {
       'forum_name': (data.get('forum_name') or '').strip() or 'Forum',
       'premise': (data.get('premise') or '').strip() or 'Members chat.',
+      'question': (
+          (data.get('question') or '').strip() or sim_lib.FOCUS_QUESTION
+      ),
       'gm_model': gm_model,
       'actors': actors,
   }
@@ -587,6 +592,13 @@ _PAGE = """<!doctype html>
   .feed-title { font-size: 22px; font-weight: 800; color: #0f1419;
                 position: sticky; top: 0; background: #f5f8fa;
                 padding: 14px 4px 14px 44px; border-bottom: 1px solid #e1e8ed; }
+  .feed-question { font-size: 16px; font-weight: 700; color: #0f1419;
+                   background: #eef6ff; border: 1px solid #cfe4fb;
+                   border-radius: 12px; padding: 12px 14px; margin: 10px 0 4px; }
+  .feed-question:empty { display: none; }
+  .feed-question .q-label { display: block; font-size: 11px; font-weight: 700;
+                   letter-spacing: .04em; text-transform: uppercase;
+                   color: #1d6fd0; margin-bottom: 3px; }
   .post { display: flex; gap: 12px; padding: 14px 8px; background: #fff;
           border: 1px solid #e1e8ed; border-radius: 12px; margin-top: 10px; }
   .reply { margin-left: 36px; background: #fbfcfe; }
@@ -729,7 +741,11 @@ _PAGE = """<!doctype html>
     <div class="section-title">Forum settings (shared)</div>
     <label>Forum name</label>
     <input id="set-forum" type="text">
-    <label>Premise / topic</label>
+    <label>Focus question (the one question the whole forum answers)</label>
+    <input id="set-question" type="text">
+    <div class="settings-hint">Every actor stays strictly on this question and
+      pushes toward an answer, so the forum is one focused thread.</div>
+    <label>Premise / background (optional)</label>
     <textarea id="set-premise"></textarea>
     <label>Game master model</label>
     <input id="set-gm" type="text" list="model-options">
@@ -758,6 +774,7 @@ _PAGE = """<!doctype html>
 </aside>
 <div class="feed">
   <div class="feed-title" id="feed-title">Forum</div>
+  <div class="feed-question" id="feed-question"></div>
   <div id="posts"></div>
   <div id="status"></div>
   <button id="more-btn" class="more-btn">Load more posts</button>
@@ -776,12 +793,14 @@ const moreBtn = document.getElementById('more-btn');
 const composeEl = document.getElementById('compose');
 const postBtn = document.getElementById('post-btn');
 const feedTitleEl = document.getElementById('feed-title');
+const feedQuestionEl = document.getElementById('feed-question');
 const modelOptionsEl = document.getElementById('model-options');
 const menuBtn = document.getElementById('menu-btn');
 const drawerEl = document.getElementById('drawer');
 const drawerBackdropEl = document.getElementById('drawer-backdrop');
 const drawerCloseEl = document.getElementById('drawer-close');
 const setForumEl = document.getElementById('set-forum');
+const setQuestionEl = document.getElementById('set-question');
 const setPremiseEl = document.getElementById('set-premise');
 const setGmEl = document.getElementById('set-gm');
 const actorsEl = document.getElementById('actors');
@@ -937,6 +956,8 @@ async function loadAll() {
     postsEl.innerHTML = '';
     renderList(data.events);
     cursor = data.cursor;
+    setTitle(data.forum_name);
+    setQuestion(data.question);
     applyFinished(data.finished);
     if (!finished) { statusEl.textContent = ''; moreBtn.disabled = false; }
   } catch (err) {
@@ -998,6 +1019,7 @@ function gatherForumSettings() {
   });
   return {
     forum_name: setForumEl.value.trim(),
+    question: setQuestionEl.value.trim(),
     premise: setPremiseEl.value.trim(),
     gm_model: setGmEl.value.trim(),
     actors: actors,
@@ -1006,6 +1028,14 @@ function gatherForumSettings() {
 
 function setTitle(name) {
   if (name) { feedTitleEl.textContent = name; document.title = name; }
+}
+function setQuestion(q) {
+  if (q) {
+    feedQuestionEl.innerHTML = '<span class="q-label">Focus question</span>'
+        + escapeHtml(q);
+  } else {
+    feedQuestionEl.textContent = '';
+  }
 }
 function applyHumanName(name) {
   humanName = name || 'You';
@@ -1027,11 +1057,13 @@ async function loadSettings() {
     twinModelEl.value = twin.model || '';
     const f = data.forum || {};
     setForumEl.value = f.forum_name || '';
+    setQuestionEl.value = f.question || '';
     setPremiseEl.value = f.premise || '';
     setGmEl.value = f.gm_model || '';
     actorsEl.innerHTML = '';
     (f.actors || []).forEach(addActorRow);
     setTitle(f.forum_name);
+    setQuestion(f.question);
   } catch (err) { /* keep defaults */ }
 }
 

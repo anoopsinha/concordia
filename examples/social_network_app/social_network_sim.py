@@ -15,10 +15,9 @@ import os
 
 from concordia.contrib.components.game_master import forum as forum_module
 from concordia.contrib.language_models.openai.gpt_model import GptLanguageModel
+from concordia.environment.engines import asynchronous
 from concordia.language_model import language_model as language_model_lib
 from concordia.language_model import retry_wrapper
-import openai
-from concordia.environment.engines import asynchronous
 import concordia.prefabs.entity as entity_prefabs
 from concordia.prefabs.game_master import async_social_media as social_gm
 import concordia.prefabs.game_master as game_master_prefabs
@@ -27,9 +26,10 @@ from concordia.typing import prefab as prefab_lib
 from concordia.utils import async_measurements
 from concordia.utils import helper_functions
 import numpy as np
+import openai
 import sentence_transformers
 
-FORUM_NAME = 'The Bay Area Futurists Forum'
+FORUM_NAME = 'The Agent Social Forum'
 FORUM_GM_NAME = 'forum_rules'
 
 # Display name for the interactive human participant.
@@ -102,9 +102,12 @@ MEMBERS = {
 
 PREMISE = (
     f'It is 2026 in the San Francisco Bay Area. Members of {FORUM_NAME} are'
-    ' discussing how to cure cancer using AI.  Their goal is to come up'
-    ' with a plan to use AI to accelerate cancer research and treatment.'
+    ' discussing how to get a job in the AI economy.  Their goal is to come up'
+    ' with a plan for getting a job.'
 )
+
+# The single question the whole forum focuses on (settable in the UI).
+FOCUS_QUESTION = 'How to get a job in the AI economy?'
 
 # Keep posts short and discourage fabrication. Appended to the GM action prompt
 # that every actor receives, so it applies to each actor when they post/reply.
@@ -118,6 +121,25 @@ BRIEF_CALL_TO_ACTION = social_gm.DEFAULT_CALL_TO_ACTION + (
     ' general knowledge; if you do not know a specific detail, stay general'
     ' rather than making one up.'
 )
+
+
+def build_call_to_action(question):
+  """Action prompt: brevity + no fabrication + strict focus on one question."""
+  # Escape braces so the GM's later .format(name=...) leaves the text intact.
+  q = (question or FOCUS_QUESTION).strip().replace('{', '{{').replace('}', '}}')
+  return BRIEF_CALL_TO_ACTION + (
+      '\nThis forum exists to answer ONE question and nothing else:'
+      f' "{q}".'
+      ' Every post and reply MUST stay strictly on this question -- never'
+      ' change the subject, start an unrelated topic, or drift. Read the'
+      ' previous messages and push the discussion forward with a logical,'
+      ' on-topic contribution that builds on what was already said and moves'
+      ' closer to a concrete answer: add a new consideration, refine or'
+      ' challenge a prior point, or propose part of the answer. Prefer'
+      ' replying within the existing thread over starting a new post, so the'
+      ' forum stays a single focused thread.'
+  )
+
 
 # History-length knobs copied from the social_media example.
 _OBSERVATION_HISTORY_LENGTH = 20
@@ -210,6 +232,7 @@ def default_settings():
   return {
       'forum_name': FORUM_NAME,
       'premise': PREMISE,
+      'question': FOCUS_QUESTION,
       'gm_model': DEFAULT_MODEL,
       'human_name': HUMAN_NAME,
       'twin': {
@@ -289,6 +312,14 @@ def _build_config(settings):
       for actor in actors
   }
   forum_name = settings['forum_name']
+  question = (settings.get('question') or FOCUS_QUESTION).strip()
+  background = (settings.get('premise') or '').strip()
+  focus_premise = (
+      'This forum is dedicated to answering a single question, and staying'
+      f' strictly on it: "{question}".'
+  )
+  if background:
+    focus_premise = background + '\n\n' + focus_premise
 
   entity_instances = [
       prefab_lib.InstanceConfig(
@@ -316,7 +347,7 @@ def _build_config(settings):
           params={
               'name': FORUM_GM_NAME,
               'forum_name': forum_name,
-              'call_to_action': BRIEF_CALL_TO_ACTION,
+              'call_to_action': build_call_to_action(question),
           },
       ),
       prefab_lib.InstanceConfig(
@@ -326,27 +357,29 @@ def _build_config(settings):
               'name': 'initial setup',
               'next_game_master_name': FORUM_GM_NAME,
               'player_specific_context': {
-                  name: '\n'.join(mem)
-                  for name, mem in member_memories.items()
+                  name: '\n'.join(mem) for name, mem in member_memories.items()
               },
               'player_specific_memories': member_memories,
               'shared_memories': [
                   (
-                      f'{forum_name} is an online forum where members discuss'
-                      ' and debate together.'
+                      f'{forum_name} exists to answer ONE single question and'
+                      f' stay on it: "{question}". Every message stays strictly'
+                      ' on this question, builds on the discussion so far, and'
+                      ' pushes toward a concrete answer without switching'
+                      ' topics. The forum is a single focused thread.'
                   ),
                   (
-                      'Members post threads, reply to each other, and react to'
-                      ' each other’s posts.'
+                      'Members reply to each other, building one on-topic'
+                      ' thread rather than starting unrelated posts.'
                   ),
                   (
                       'The culture here favors brief, punchy posts -- a'
                       ' sentence or two. Long-winded essays are frowned upon.'
                   ),
                   (
-                      'Members speak from opinion and general knowledge. They do'
-                      ' not fabricate citations, statistics, links, or research'
-                      ' results, and calling out made-up specifics is'
+                      'Members speak from opinion and general knowledge. They'
+                      ' do not fabricate citations, statistics, links, or'
+                      ' research results, and calling out made-up specifics is'
                       ' encouraged.'
                   ),
               ],
@@ -355,7 +388,7 @@ def _build_config(settings):
   ]
 
   return prefab_lib.Config(
-      default_premise=settings['premise'],
+      default_premise=focus_premise,
       prefabs={
           **helper_functions.get_package_classes(entity_prefabs),
           **helper_functions.get_package_classes(game_master_prefabs),
