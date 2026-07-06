@@ -98,6 +98,22 @@ def _more_allowed(user_id):
 
 app = flask.Flask(__name__)
 auth.init_db(_default_forum_settings())
+
+
+def _sync_question_from_code():
+  """Make the code's FOCUS_QUESTION the source of truth on each launch.
+
+  The forum question is persisted in the DB (and editable in the UI), so a
+  later edit to sim_lib.FOCUS_QUESTION would otherwise be ignored for an
+  already-seeded DB. Re-sync it here so restarting the app picks up code edits.
+  """
+  forum = auth.get_forum_settings()
+  if forum.get('question') != sim_lib.FOCUS_QUESTION:
+    forum['question'] = sim_lib.FOCUS_QUESTION
+    auth.save_forum_settings(forum)
+
+
+_sync_question_from_code()
 app.secret_key = auth.get_secret_key()
 
 # Shared simulation state. _cond guards step accounting; _request_lock

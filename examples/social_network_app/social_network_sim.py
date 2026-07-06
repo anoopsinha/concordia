@@ -102,12 +102,11 @@ MEMBERS = {
 
 PREMISE = (
     f'It is 2026 in the San Francisco Bay Area. Members of {FORUM_NAME} are'
-    ' discussing how to get a job in the AI economy.  Their goal is to come up'
-    ' with a plan for getting a job.'
+    ' discussing how should college education change given AI.'
 )
 
 # The single question the whole forum focuses on (settable in the UI).
-FOCUS_QUESTION = 'How to get a job in the AI economy?'
+FOCUS_QUESTION = 'How should college education change given AI?'
 
 # Keep posts short and discourage fabrication. Appended to the GM action prompt
 # that every actor receives, so it applies to each actor when they post/reply.
